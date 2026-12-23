@@ -42,8 +42,11 @@ from ..ir import (
     SyncThreadsStmt,
     TensorParam,
     TidExpr,
+    TileMmaStmt,
     UnaryOp,
     VarRef,
+    Vec4MaxExpr,
+    Vec4SumExpr,
 )
 from ..targets import TargetSpec
 
@@ -154,6 +157,10 @@ class _VulkanEmitter:
             return f"vec4({e.tensor}_data[{off}], {e.tensor}_data[({off}) + 1], {e.tensor}_data[({off}) + 2], {e.tensor}_data[({off}) + 3])"
         if isinstance(e, Dot4Expr):
             return f"dot({self.expr(e.left)}, {self.expr(e.right)})"
+        if isinstance(e, Vec4MaxExpr):
+            return f"zero_v4_max_elem({self.expr(e.value)})"
+        if isinstance(e, Vec4SumExpr):
+            return f"zero_v4_sum_elem({self.expr(e.value)})"
         if isinstance(e, BlockSumExpr):
             return f"zero_block_sum({self.expr(e.value)})"
         if isinstance(e, BlockMaxExpr):
@@ -211,6 +218,32 @@ class _VulkanEmitter:
                     out.append(f"{indent}{st.tensor}_data[({off}) + 3] = _v4_{tid}.w;")
             elif isinstance(st, SyncThreadsStmt):
                 out.append(f"{indent}barrier();")
+            elif isinstance(st, TileMmaStmt):
+                ta = self.tensors[st.a_tensor]
+                tc = self.tensors[st.c_tensor]
+                n_dim_g = _dim_glsl(tc.shape[1])
+                load_fn = "zero_bf16_load" if ta.dtype == "bf16" else "zero_fp16_load"
+                tid = self._next_tmp()
+                out.append(f"{indent}{{ /* verified 16x16x16 tile matmul */")
+                out.append(f"{indent}    int _mr0_{tid} = {self.expr(st.row0)};")
+                out.append(f"{indent}    int _mc0_{tid} = {self.expr(st.col0)};")
+                out.append(f"{indent}    int _mk_{tid} = {self.expr(st.k_dim)};")
+                out.append(f"{indent}    int _mn_{tid} = {n_dim_g};")
+                out.append(f"{indent}    uint _mlt_{tid} = gl_LocalInvocationIndex;")
+                out.append(f"{indent}    for (uint _idx = _mlt_{tid}; _idx < 256u; _idx += {self.k.block_threads}u) {{")
+                out.append(f"{indent}        int _ri = int(_idx >> 4u); int _cj = int(_idx & 15u);")
+                out.append(f"{indent}        float _acc = 0.0;")
+                out.append(f"{indent}        for (int _kk = 0; _kk < _mk_{tid}; ++_kk) {{")
+                out.append(f"{indent}            int _ao = (_mr0_{tid} + _ri) * _mk_{tid} + _kk;")
+                out.append(f"{indent}            int _bo = _kk * _mn_{tid} + (_mc0_{tid} + _cj);")
+                out.append(f"{indent}            float _av = {load_fn}({st.a_tensor}_data[_ao >> 1], _ao & 1);")
+                out.append(f"{indent}            float _bv = {load_fn}({st.b_tensor}_data[_bo >> 1], _bo & 1);")
+                out.append(f"{indent}            _acc += _av * _bv;")
+                out.append(f"{indent}        }}")
+                out.append(f"{indent}        {st.c_tensor}_data[(_mr0_{tid} + _ri) * _mn_{tid} + (_mc0_{tid} + _cj)] = _acc;")
+                out.append(f"{indent}    }}")
+                out.append(f"{indent}    barrier();")
+                out.append(f"{indent}}}")
             elif isinstance(st, ForStmt):
                 tid = self._next_tmp()
                 stop_var = f"_z_stop_{tid}"
@@ -254,6 +287,10 @@ def emit_vulkan_source(
         f"// Verification: {vstatus} | Source SHA-256: {sha}",
         "",
     ]
+    if kernel.uses_block_reduce:
+        lines.append("#extension GL_KHR_shader_subgroup_basic : enable")
+        lines.append("#extension GL_KHR_shader_subgroup_arithmetic : enable")
+        lines.append("")
     lines.append(f"layout(local_size_x = {bx}, local_size_y = {by}, local_size_z = 1) in;")
     lines.append("")
 
@@ -276,9 +313,13 @@ def emit_vulkan_source(
         dims = "".join(f"[{d}]" for d in sh.shape)
         lines.append(f"shared float {sh.name}{dims};")
     if kernel.uses_block_reduce:
-        lines.append(f"shared float _zero_reduce_scratch[{kernel.block_threads}];")
+        lines.append("shared float _zero_reduce_scratch[64];")
     if kernel.shared_allocs or kernel.uses_block_reduce:
         lines.append("")
+
+    lines.append("float zero_v4_max_elem(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }")
+    lines.append("float zero_v4_sum_elem(vec4 v) { return (v.x + v.y) + (v.z + v.w); }")
+    lines.append("")
 
     if kernel.uses_dtype("bf16") or kernel.uses_dtype("fp16"):
         lines.extend(
@@ -311,22 +352,19 @@ def emit_vulkan_source(
             ]
         )
 
-    init_stride = 1 << max(0, (kernel.block_threads - 1).bit_length() - 1) if kernel.block_threads > 1 else 0
-
     if kernel.uses_block_sum:
         lines.extend(
             [
                 "float zero_block_sum(float v) {",
-                "    uint lt = gl_LocalInvocationIndex;",
-                "    _zero_reduce_scratch[lt] = v;",
-                "    barrier();",
-                f"    for (uint s = {init_stride}u; s > 0u; s >>= 1u) {{",
-                f"        if (lt < s && (lt + s) < {kernel.block_threads}u) {{",
-                "            _zero_reduce_scratch[lt] += _zero_reduce_scratch[lt + s];",
-                "        }",
-                "        barrier();",
+                "    v = subgroupAdd(v);",
+                "    if (gl_SubgroupInvocationID == 0u) {",
+                "        _zero_reduce_scratch[gl_SubgroupID] = v;",
                 "    }",
-                "    float res = _zero_reduce_scratch[0];",
+                "    barrier();",
+                "    float res = 0.0;",
+                "    for (uint s = 0u; s < gl_NumSubgroups; ++s) {",
+                "        res += _zero_reduce_scratch[s];",
+                "    }",
                 "    barrier();",
                 "    return res;",
                 "}",
@@ -338,16 +376,15 @@ def emit_vulkan_source(
         lines.extend(
             [
                 "float zero_block_max(float v) {",
-                "    uint lt = gl_LocalInvocationIndex;",
-                "    _zero_reduce_scratch[lt] = v;",
-                "    barrier();",
-                f"    for (uint s = {init_stride}u; s > 0u; s >>= 1u) {{",
-                f"        if (lt < s && (lt + s) < {kernel.block_threads}u) {{",
-                "            _zero_reduce_scratch[lt] = max(_zero_reduce_scratch[lt], _zero_reduce_scratch[lt + s]);",
-                "        }",
-                "        barrier();",
+                "    v = subgroupMax(v);",
+                "    if (gl_SubgroupInvocationID == 0u) {",
+                "        _zero_reduce_scratch[gl_SubgroupID] = v;",
                 "    }",
+                "    barrier();",
                 "    float res = _zero_reduce_scratch[0];",
+                "    for (uint s = 1u; s < gl_NumSubgroups; ++s) {",
+                "        res = max(res, _zero_reduce_scratch[s]);",
+                "    }",
                 "    barrier();",
                 "    return res;",
                 "}",

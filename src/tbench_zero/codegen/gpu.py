@@ -44,8 +44,11 @@ from ..ir import (
     SyncThreadsStmt,
     TensorParam,
     TidExpr,
+    TileMmaStmt,
     UnaryOp,
     VarRef,
+    Vec4MaxExpr,
+    Vec4SumExpr,
 )
 from ..targets import TargetSpec
 
@@ -120,6 +123,8 @@ class _GpuEmitter:
         if isinstance(e, SqrtExpr):
             return f"sqrtf({self.expr(e.value)})"
         if isinstance(e, ExpExpr):
+            if e.ty == "vec4_f32":
+                return f"zero_v4_exp({self.expr(e.value)})"
             return f"expf({self.expr(e.value)})"
         if isinstance(e, LogExpr):
             return f"logf({self.expr(e.value)})"
@@ -130,10 +135,20 @@ class _GpuEmitter:
         if isinstance(e, AbsExpr):
             return f"fabsf({self.expr(e.value)})"
         if isinstance(e, MaxExpr):
+            if e.ty == "vec4_f32":
+                if e.right.ty == "vec4_f32":
+                    return f"zero_v4_max({self.expr(e.left)}, {self.expr(e.right)})"
+                return f"zero_v4_maxs({self.expr(e.left)}, {self.expr(e.right)})"
             return f"fmaxf({self.expr(e.left)}, {self.expr(e.right)})"
         if isinstance(e, MinExpr):
+            if e.ty == "vec4_f32":
+                if e.right.ty == "vec4_f32":
+                    return f"zero_v4_min({self.expr(e.left)}, {self.expr(e.right)})"
+                return f"zero_v4_mins({self.expr(e.left)}, {self.expr(e.right)})"
             return f"fminf({self.expr(e.left)}, {self.expr(e.right)})"
         if isinstance(e, UnaryOp):
+            if e.op == "-" and e.ty == "vec4_f32":
+                return f"zero_v4_neg({self.expr(e.operand)})"
             op = "!" if e.op == "not" else "-"
             return f"({op}({self.expr(e.operand)}))"
         if isinstance(e, SelectExpr):
@@ -155,8 +170,14 @@ class _GpuEmitter:
                     fn = {"+": "zero_v4_adds", "-": "zero_v4_subs", "*": "zero_v4_muls", "/": "zero_v4_divs"}[e.op]
                     return f"{fn}({ls}, {rs})"
                 if e.left.ty == "f32" and e.right.ty == "vec4_f32":
-                    fn = {"+": "zero_v4_adds", "*": "zero_v4_muls"}[e.op]
-                    return f"{fn}({rs}, {ls})"
+                    if e.op == "+":
+                        return f"zero_v4_adds({rs}, {ls})"
+                    if e.op == "*":
+                        return f"zero_v4_muls({rs}, {ls})"
+                    if e.op == "-":
+                        return f"zero_v4_ssub({ls}, {rs})"
+                    if e.op == "/":
+                        return f"zero_v4_sdiv({ls}, {rs})"
             return f"(({self.expr(e.left)}) {e.op} ({self.expr(e.right)}))"
         if isinstance(e, GlobalLoad):
             tp = self.tensors[e.tensor]
@@ -180,6 +201,10 @@ class _GpuEmitter:
             return f"zero_load4({e.tensor} + {off})"
         if isinstance(e, Dot4Expr):
             return f"zero_dot4({self.expr(e.left)}, {self.expr(e.right)})"
+        if isinstance(e, Vec4MaxExpr):
+            return f"zero_v4_max_elem({self.expr(e.value)})"
+        if isinstance(e, Vec4SumExpr):
+            return f"zero_v4_sum_elem({self.expr(e.value)})"
         if isinstance(e, BlockSumExpr):
             return f"zero_block_sum<{self.k.block_threads}, {self.t.subgroup_width}>({self.expr(e.value)}, _zero_reduce_scratch)"
         if isinstance(e, BlockMaxExpr):
@@ -218,6 +243,15 @@ class _GpuEmitter:
                     out.append(f"{indent}zero_store4({st.tensor} + {off}, {rhs});")
             elif isinstance(st, SyncThreadsStmt):
                 out.append(f"{indent}__syncthreads();")
+            elif isinstance(st, TileMmaStmt):
+                ta = self.tensors[st.a_tensor]
+                tc = self.tensors[st.c_tensor]
+                n_dim_c = _dim_c(tc.shape[1])
+                fn_mma = "zero_mma_tile16_bf16" if ta.dtype == "bf16" else "zero_mma_tile16_fp16"
+                out.append(
+                    f"{indent}{fn_mma}({st.c_tensor}, {st.a_tensor}, {st.b_tensor}, "
+                    f"{self.expr(st.row0)}, {self.expr(st.col0)}, {self.expr(st.k_dim)}, {n_dim_c});"
+                )
             elif isinstance(st, ForStmt):
                 tid = self._next_tmp()
                 stop_var = f"_z_stop_{tid}"
@@ -303,22 +337,38 @@ _BF16_FP16_DEVICE_HELPERS: list[str] = [
     "    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | ((mant + 0x1000u) >> 13));",
     "}",
     "__device__ __forceinline__ zero_f32x4 zero_load4_bf16(const uint16_t* p) {",
-    "    uint16_t raw[4];",
-    "    memcpy(raw, p, sizeof(raw));",
-    "    return {zero_bf16_to_f32(raw[0]), zero_bf16_to_f32(raw[1]), zero_bf16_to_f32(raw[2]), zero_bf16_to_f32(raw[3])};",
+    "    const uint64_t packed = *reinterpret_cast<const uint64_t*>(p);",
+    "    return {",
+    "        zero_bf16_to_f32(static_cast<uint16_t>(packed & 0xffffULL)),",
+    "        zero_bf16_to_f32(static_cast<uint16_t>((packed >> 16) & 0xffffULL)),",
+    "        zero_bf16_to_f32(static_cast<uint16_t>((packed >> 32) & 0xffffULL)),",
+    "        zero_bf16_to_f32(static_cast<uint16_t>((packed >> 48) & 0xffffULL))",
+    "    };",
     "}",
     "__device__ __forceinline__ void zero_store4_bf16(uint16_t* p, zero_f32x4 v) {",
-    "    uint16_t raw[4] = {zero_f32_to_bf16(v.x), zero_f32_to_bf16(v.y), zero_f32_to_bf16(v.z), zero_f32_to_bf16(v.w)};",
-    "    memcpy(p, raw, sizeof(raw));",
+    "    const uint64_t packed =",
+    "        static_cast<uint64_t>(zero_f32_to_bf16(v.x)) |",
+    "        (static_cast<uint64_t>(zero_f32_to_bf16(v.y)) << 16) |",
+    "        (static_cast<uint64_t>(zero_f32_to_bf16(v.z)) << 32) |",
+    "        (static_cast<uint64_t>(zero_f32_to_bf16(v.w)) << 48);",
+    "    *reinterpret_cast<uint64_t*>(p) = packed;",
     "}",
     "__device__ __forceinline__ zero_f32x4 zero_load4_fp16(const uint16_t* p) {",
-    "    uint16_t raw[4];",
-    "    memcpy(raw, p, sizeof(raw));",
-    "    return {zero_fp16_to_f32(raw[0]), zero_fp16_to_f32(raw[1]), zero_fp16_to_f32(raw[2]), zero_fp16_to_f32(raw[3])};",
+    "    const uint64_t packed = *reinterpret_cast<const uint64_t*>(p);",
+    "    return {",
+    "        zero_fp16_to_f32(static_cast<uint16_t>(packed & 0xffffULL)),",
+    "        zero_fp16_to_f32(static_cast<uint16_t>((packed >> 16) & 0xffffULL)),",
+    "        zero_fp16_to_f32(static_cast<uint16_t>((packed >> 32) & 0xffffULL)),",
+    "        zero_fp16_to_f32(static_cast<uint16_t>((packed >> 48) & 0xffffULL))",
+    "    };",
     "}",
     "__device__ __forceinline__ void zero_store4_fp16(uint16_t* p, zero_f32x4 v) {",
-    "    uint16_t raw[4] = {zero_f32_to_fp16(v.x), zero_f32_to_fp16(v.y), zero_f32_to_fp16(v.z), zero_f32_to_fp16(v.w)};",
-    "    memcpy(p, raw, sizeof(raw));",
+    "    const uint64_t packed =",
+    "        static_cast<uint64_t>(zero_f32_to_fp16(v.x)) |",
+    "        (static_cast<uint64_t>(zero_f32_to_fp16(v.y)) << 16) |",
+    "        (static_cast<uint64_t>(zero_f32_to_fp16(v.z)) << 32) |",
+    "        (static_cast<uint64_t>(zero_f32_to_fp16(v.w)) << 48);",
+    "    *reinterpret_cast<uint64_t*>(p) = packed;",
     "}",
     "",
 ]
@@ -342,6 +392,7 @@ def emit_gpu_source(
         f"/* Verification: {vstatus} | Source SHA-256: {sha} */",
         "",
         header_inc,
+        *(["#include <mma.h>", "#include <cuda_bf16.h>", "#include <cuda_fp16.h>"] if (is_cuda and kernel.uses_tile_mma) else []),
         "#include <math.h>",
         "#include <stdbool.h>",
         "#include <stddef.h>",
@@ -365,13 +416,12 @@ def emit_gpu_source(
         "}",
         "",
         "__device__ __forceinline__ zero_f32x4 zero_load4(const float* p) {",
-        "    zero_f32x4 v;",
-        "    memcpy(&v, p, sizeof(zero_f32x4));",
-        "    return v;",
+        "    const float4 v = *reinterpret_cast<const float4*>(p);",
+        "    return {v.x, v.y, v.z, v.w};",
         "}",
         "",
         "__device__ __forceinline__ void zero_store4(float* p, zero_f32x4 v) {",
-        "    memcpy(p, &v, sizeof(zero_f32x4));",
+        "    *reinterpret_cast<float4*>(p) = make_float4(v.x, v.y, v.z, v.w);",
         "}",
         "",
         "__device__ __forceinline__ zero_f32x4 zero_v4_add(zero_f32x4 a, zero_f32x4 b) {",
@@ -401,11 +451,135 @@ def emit_gpu_source(
         "__device__ __forceinline__ float zero_dot4(zero_f32x4 a, zero_f32x4 b) {",
         "    return ((a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w));",
         "}",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_neg(zero_f32x4 a) { return {-a.x, -a.y, -a.z, -a.w}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_ssub(float s, zero_f32x4 a) { return {s - a.x, s - a.y, s - a.z, s - a.w}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_sdiv(float s, zero_f32x4 a) { return {s / a.x, s / a.y, s / a.z, s / a.w}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_exp(zero_f32x4 a) { return {expf(a.x), expf(a.y), expf(a.z), expf(a.w)}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_max(zero_f32x4 a, zero_f32x4 b) { return {fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), fmaxf(a.w, b.w)}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_maxs(zero_f32x4 a, float s) { return {fmaxf(a.x, s), fmaxf(a.y, s), fmaxf(a.z, s), fmaxf(a.w, s)}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_min(zero_f32x4 a, zero_f32x4 b) { return {fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), fminf(a.w, b.w)}; }",
+        "__device__ __forceinline__ zero_f32x4 zero_v4_mins(zero_f32x4 a, float s) { return {fminf(a.x, s), fminf(a.y, s), fminf(a.z, s), fminf(a.w, s)}; }",
+        "__device__ __forceinline__ float zero_v4_max_elem(zero_f32x4 a) { return fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)); }",
+        "__device__ __forceinline__ float zero_v4_sum_elem(zero_f32x4 a) { return ((a.x + a.y) + (a.z + a.w)); }",
         "",
     ]
 
     if kernel.uses_dtype("bf16") or kernel.uses_dtype("fp16"):
         lines.extend(_BF16_FP16_DEVICE_HELPERS)
+
+    if kernel.uses_tile_mma:
+        if is_cuda:
+            lines.extend(
+                [
+                    "__device__ __forceinline__ void zero_mma_tile16_bf16(",
+                    "    float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,",
+                    "    int64_t row0, int64_t col0, int64_t K, uint64_t N",
+                    ") {",
+                    "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);",
+                    "    if (lt < 32) {",
+                    "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a_frag;",
+                    "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> b_frag;",
+                    "        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;",
+                    "        nvcuda::wmma::fill_fragment(c_frag, 0.0f);",
+                    "        const __nv_bfloat16* Ap = reinterpret_cast<const __nv_bfloat16*>(A);",
+                    "        const __nv_bfloat16* Bp = reinterpret_cast<const __nv_bfloat16*>(B);",
+                    "        for (int64_t k = 0; k < K; k += 16) {",
+                    "            nvcuda::wmma::load_matrix_sync(a_frag, Ap + static_cast<uint64_t>(row0) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k), static_cast<unsigned>(K));",
+                    "            nvcuda::wmma::load_matrix_sync(b_frag, Bp + static_cast<uint64_t>(k) * N + static_cast<uint64_t>(col0), static_cast<unsigned>(N));",
+                    "            nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);",
+                    "        }",
+                    "        nvcuda::wmma::store_matrix_sync(C + static_cast<uint64_t>(row0) * N + static_cast<uint64_t>(col0), c_frag, static_cast<unsigned>(N), nvcuda::wmma::mem_row_major);",
+                    "    }",
+                    "    __syncthreads();",
+                    "}",
+                    "__device__ __forceinline__ void zero_mma_tile16_fp16(",
+                    "    float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,",
+                    "    int64_t row0, int64_t col0, int64_t K, uint64_t N",
+                    ") {",
+                    "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);",
+                    "    if (lt < 32) {",
+                    "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a_frag;",
+                    "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b_frag;",
+                    "        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;",
+                    "        nvcuda::wmma::fill_fragment(c_frag, 0.0f);",
+                    "        const __half* Ap = reinterpret_cast<const __half*>(A);",
+                    "        const __half* Bp = reinterpret_cast<const __half*>(B);",
+                    "        for (int64_t k = 0; k < K; k += 16) {",
+                    "            nvcuda::wmma::load_matrix_sync(a_frag, Ap + static_cast<uint64_t>(row0) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k), static_cast<unsigned>(K));",
+                    "            nvcuda::wmma::load_matrix_sync(b_frag, Bp + static_cast<uint64_t>(k) * N + static_cast<uint64_t>(col0), static_cast<unsigned>(N));",
+                    "            nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);",
+                    "        }",
+                    "        nvcuda::wmma::store_matrix_sync(C + static_cast<uint64_t>(row0) * N + static_cast<uint64_t>(col0), c_frag, static_cast<unsigned>(N), nvcuda::wmma::mem_row_major);",
+                    "    }",
+                    "    __syncthreads();",
+                    "}",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "typedef short zero_mfma_v4s __attribute__((ext_vector_type(4)));",
+                    "typedef _Float16 zero_mfma_v4h __attribute__((ext_vector_type(4)));",
+                    "typedef float zero_mfma_v4f __attribute__((ext_vector_type(4)));",
+                    "__device__ __forceinline__ void zero_mma_tile16_bf16(",
+                    "    float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,",
+                    "    int64_t row0, int64_t col0, int64_t K, uint64_t N",
+                    ") {",
+                    "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);",
+                    "    if (lt < 64) {",
+                    "        const int i16 = lt & 15;",
+                    "        const int g4 = (lt >> 4) * 4;",
+                    "        zero_mfma_v4f acc = {0.0f, 0.0f, 0.0f, 0.0f};",
+                    "        for (int64_t k = 0; k < K; k += 16) {",
+                    "            zero_mfma_v4s a_v, b_v;",
+                    "            #pragma unroll",
+                    "            for (int e = 0; e < 4; ++e) {",
+                    "                a_v[e] = static_cast<short>(A[static_cast<uint64_t>(row0 + i16) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k + g4 + e)]);",
+                    "                b_v[e] = static_cast<short>(B[static_cast<uint64_t>(k + g4 + e) * N + static_cast<uint64_t>(col0 + i16)]);",
+                    "            }",
+                    "            acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(b_v, a_v, acc, 0, 0, 0);",
+                    "        }",
+                    "        #pragma unroll",
+                    "        for (int e = 0; e < 4; ++e) {",
+                    "            C[static_cast<uint64_t>(row0 + g4 + e) * N + static_cast<uint64_t>(col0 + i16)] = acc[e];",
+                    "        }",
+                    "    }",
+                    "    __syncthreads();",
+                    "}",
+                    "__device__ __forceinline__ void zero_mma_tile16_fp16(",
+                    "    float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,",
+                    "    int64_t row0, int64_t col0, int64_t K, uint64_t N",
+                    ") {",
+                    "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);",
+                    "    if (lt < 64) {",
+                    "        const int i16 = lt & 15;",
+                    "        const int g4 = (lt >> 4) * 4;",
+                    "        zero_mfma_v4f acc = {0.0f, 0.0f, 0.0f, 0.0f};",
+                    "        for (int64_t k = 0; k < K; k += 16) {",
+                    "            zero_mfma_v4h a_v, b_v;",
+                    "            #pragma unroll",
+                    "            for (int e = 0; e < 4; ++e) {",
+                    "                uint16_t ar = A[static_cast<uint64_t>(row0 + i16) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k + g4 + e)];",
+                    "                uint16_t br = B[static_cast<uint64_t>(k + g4 + e) * N + static_cast<uint64_t>(col0 + i16)];",
+                    "                _Float16 af, bf;",
+                    "                memcpy(&af, &ar, sizeof(_Float16));",
+                    "                memcpy(&bf, &br, sizeof(_Float16));",
+                    "                a_v[e] = af;",
+                    "                b_v[e] = bf;",
+                    "            }",
+                    "            acc = __builtin_amdgcn_mfma_f32_16x16x16f16(b_v, a_v, acc, 0, 0, 0);",
+                    "        }",
+                    "        #pragma unroll",
+                    "        for (int e = 0; e < 4; ++e) {",
+                    "            C[static_cast<uint64_t>(row0 + g4 + e) * N + static_cast<uint64_t>(col0 + i16)] = acc[e];",
+                    "        }",
+                    "    }",
+                    "    __syncthreads();",
+                    "}",
+                    "",
+                ]
+            )
 
     if kernel.uses_block_sum:
         if is_cuda:

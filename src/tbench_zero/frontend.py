@@ -53,9 +53,12 @@ from .ir import (
     TensorDtype,
     TensorParam,
     TidExpr,
+    TileMmaStmt,
     UnaryOp,
     ValueType,
     VarRef,
+    Vec4MaxExpr,
+    Vec4SumExpr,
 )
 
 _INT_TYPES: frozenset[ValueType] = frozenset({"dim", "i32", "i64"})
@@ -134,6 +137,7 @@ class _KernelLowerer:
         self.shared: dict[str, SharedAlloc] = {}
         self.uses_block_sum: bool = False
         self.uses_block_max: bool = False
+        self.uses_tile_mma: bool = False
         self.grid_rank: int = 1
         self.block_rank: int = 1
 
@@ -316,7 +320,7 @@ class _KernelLowerer:
                 return BinOp(ty="vec4_f32", span=sp, op=op_s, left=left, right=right)
             if left.ty == "vec4_f32" and right.ty == "f32" and op_s in ("+", "-", "*", "/"):
                 return BinOp(ty="vec4_f32", span=sp, op=op_s, left=left, right=right)
-            if left.ty == "f32" and right.ty == "vec4_f32" and op_s in ("+", "*"):
+            if left.ty == "f32" and right.ty == "vec4_f32" and op_s in ("+", "-", "*", "/"):
                 return BinOp(ty="vec4_f32", span=sp, op=op_s, left=left, right=right)
             raise _err(
                 "Z0025",
@@ -413,6 +417,8 @@ class _KernelLowerer:
                 if len(args) != 1:
                     raise _err("Z0031", f"`{fn}(x)` requires 1 `f32` argument.", node, self.filename)
                 v = self._lower_expr(args[0], in_requires=in_requires)
+                if fn == "exp" and v.ty == "vec4_f32":
+                    return ExpExpr(ty="vec4_f32", span=sp, value=v)
                 if v.ty != "f32":
                     raise _err("Z0031", f"`{fn}` requires `f32`, got `{v.ty}`.", node, self.filename)
                 cls = {"exp": ExpExpr, "log": LogExpr, "sin": SinExpr, "cos": CosExpr, "abs": AbsExpr}[fn]
@@ -423,6 +429,8 @@ class _KernelLowerer:
                     raise _err("Z0031", f"`{fn}(a, b)` requires 2 `f32` arguments.", node, self.filename)
                 a = self._lower_expr(args[0], in_requires=in_requires)
                 b = self._lower_expr(args[1], in_requires=in_requires)
+                if a.ty == "vec4_f32" and b.ty in ("f32", "vec4_f32"):
+                    return MaxExpr(ty="vec4_f32", span=sp, left=a, right=b) if fn == "max" else MinExpr(ty="vec4_f32", span=sp, left=a, right=b)
                 if a.ty != "f32" or b.ty != "f32":
                     raise _err("Z0031", f"`{fn}` requires two `f32` values, got `{a.ty}` and `{b.ty}`.", node, self.filename)
                 return MaxExpr(ty="f32", span=sp, left=a, right=b) if fn == "max" else MinExpr(ty="f32", span=sp, left=a, right=b)
@@ -469,6 +477,14 @@ class _KernelLowerer:
                 if a.ty != "vec4_f32" or b.ty != "vec4_f32":
                     raise _err("Z0032", f"`dot4` requires two `vec4_f32` values, got `{a.ty}` and `{b.ty}`.", node, self.filename)
                 return Dot4Expr(ty="f32", span=sp, left=a, right=b)
+
+            if fn in ("v4_max", "v4_sum"):
+                if len(args) != 1:
+                    raise _err("Z0032", f"`{fn}(v)` requires 1 `vec4_f32` argument.", node, self.filename)
+                v = self._lower_expr(args[0])
+                if v.ty != "vec4_f32":
+                    raise _err("Z0032", f"`{fn}` requires `vec4_f32`, got `{v.ty}`.", node, self.filename)
+                return Vec4MaxExpr(ty="f32", span=sp, value=v) if fn == "v4_max" else Vec4SumExpr(ty="f32", span=sp, value=v)
 
             if fn == "block_sum":
                 if not allow_block_reduce:
@@ -611,6 +627,45 @@ class _KernelLowerer:
                         raise _err("Z0044", f"`store4` value must be `vec4_f32`, got `{val.ty}`.", cargs[-1], self.filename)
                     stmts.append(Store4Stmt(span=sp, tensor=tp.name, indices=tuple(idxs), value=val))
                     continue
+                if fn == "mma_tile16":
+                    if len(cargs) != 6:
+                        raise _err(
+                            "Z0044",
+                            "`mma_tile16(C, A, B, row0, col0, K)` requires 6 arguments: output tensor C, input tensors A and B, row0, col0, and K.",
+                            node,
+                            self.filename,
+                        )
+                    for idx_a, label in ((0, "C"), (1, "A"), (2, "B")):
+                        if not isinstance(cargs[idx_a], ast.Name) or cargs[idx_a].id not in self.tensors:
+                            raise _err("Z0044", f"`mma_tile16` argument `{label}` must be a tensor parameter.", cargs[idx_a], self.filename)
+                    tc = self.tensors[cargs[0].id]
+                    ta = self.tensors[cargs[1].id]
+                    tb = self.tensors[cargs[2].id]
+                    if tc.access != "Out" or tc.dtype != "f32" or tc.rank != 2:
+                        raise _err("Z0044", f"`mma_tile16` output `{tc.name}` must be `Out[f32, M, N]`.", cargs[0], self.filename)
+                    if ta.access != "In" or ta.dtype not in ("bf16", "fp16") or ta.rank != 2:
+                        raise _err("Z0044", f"`mma_tile16` input `{ta.name}` must be `In[bf16|fp16, M, K]`.", cargs[1], self.filename)
+                    if tb.access != "In" or tb.dtype != ta.dtype or tb.rank != 2:
+                        raise _err("Z0044", f"`mma_tile16` input `{tb.name}` must be `In[{ta.dtype}, K, N]`.", cargs[2], self.filename)
+                    row0_e = self._lower_expr(cargs[3])
+                    col0_e = self._lower_expr(cargs[4])
+                    k_e = self._lower_expr(cargs[5])
+                    for arg_e, raw_a, nm in ((row0_e, cargs[3], "row0"), (col0_e, cargs[4], "col0"), (k_e, cargs[5], "K")):
+                        if not _is_int_ty(arg_e.ty):
+                            raise _err("Z0044", f"`mma_tile16` `{nm}` must be integer, got `{arg_e.ty}`.", raw_a, self.filename)
+                    self.uses_tile_mma = True
+                    stmts.append(
+                        TileMmaStmt(
+                            span=sp,
+                            c_tensor=tc.name,
+                            a_tensor=ta.name,
+                            b_tensor=tb.name,
+                            row0=row0_e,
+                            col0=col0_e,
+                            k_dim=k_e,
+                        )
+                    )
+                    continue
                 if fn == "requires":
                     raise _err("Z0045", "`requires(...)` declarations must appear at the top of the kernel before executable statements.", node, self.filename)
                 raise _err("Z0044", f"Unsupported statement call `{fn}`.", node, self.filename)
@@ -745,6 +800,7 @@ class _KernelLowerer:
             span=self._sp(fn_node),
             uses_block_sum=self.uses_block_sum,
             uses_block_max=self.uses_block_max,
+            uses_tile_mma=self.uses_tile_mma,
         )
 
 

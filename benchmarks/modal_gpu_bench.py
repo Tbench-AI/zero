@@ -58,7 +58,7 @@ def run_h100_benchmarks() -> dict:
 
     out_dir = Path("/tmp/bench_cuda")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for k in ("swiglu", "add_rms", "softmax", "gemm"):
+    for k in ("swiglu", "swiglu_bf16", "add_rms", "softmax", "softmax_vec4", "gemm", "gemm_wmma", "flash_attn_v2"):
         subprocess.run(
             [
                 "/workspace/native/zeroc",
@@ -86,9 +86,13 @@ def run_h100_benchmarks() -> dict:
             f"-I{out_dir}",
             "/workspace/benchmarks/cuda_bench.cu",
             str(out_dir / "swiglu.sm90.cu"),
+            str(out_dir / "swiglu_bf16.sm90.cu"),
             str(out_dir / "add_rms.sm90.cu"),
             str(out_dir / "softmax.sm90.cu"),
+            str(out_dir / "softmax_vec4.sm90.cu"),
             str(out_dir / "gemm.sm90.cu"),
+            str(out_dir / "gemm_wmma.sm90.cu"),
+            str(out_dir / "flash_attn_v2.sm90.cu"),
             "-o",
             str(out_dir / "cuda_bench"),
         ],

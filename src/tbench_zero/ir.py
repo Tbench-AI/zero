@@ -234,6 +234,16 @@ class Dot4Expr(Expr):
 
 
 @dataclass(frozen=True)
+class Vec4MaxExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class Vec4SumExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
 class BlockSumExpr(Expr):
     value: Expr
 
@@ -284,6 +294,19 @@ class SyncThreadsStmt(Stmt):
 
 
 @dataclass(frozen=True)
+class TileMmaStmt(Stmt):
+    """Verified 16x16x16 hardware Tensor/Matrix Core tile multiply-accumulate:
+    C[row0:row0+16, col0:col0+16] = sum_{k=0..k_dim-1} A[row0:row0+16, k] * B[k, col0:col0+16]
+    """
+    c_tensor: str
+    a_tensor: str
+    b_tensor: str
+    row0: Expr
+    col0: Expr
+    k_dim: Expr
+
+
+@dataclass(frozen=True)
 class ForStmt(Stmt):
     var: str
     start: Expr
@@ -313,6 +336,7 @@ class KernelIR:
     span: Span
     uses_block_sum: bool = False
     uses_block_max: bool = False
+    uses_tile_mma: bool = False
 
     @property
     def uses_block_reduce(self) -> bool:
@@ -403,6 +427,10 @@ def format_expr(e: Expr) -> str:
         return f"load.vec4 {e.tensor}[{idx}]"
     if isinstance(e, Dot4Expr):
         return f"dot4({format_expr(e.left)}, {format_expr(e.right)})"
+    if isinstance(e, Vec4MaxExpr):
+        return f"v4_max({format_expr(e.value)})"
+    if isinstance(e, Vec4SumExpr):
+        return f"v4_sum({format_expr(e.value)})"
     if isinstance(e, BlockSumExpr):
         return f"reduce.workgroup.add({format_expr(e.value)})"
     if isinstance(e, BlockMaxExpr):
@@ -441,6 +469,11 @@ def pretty_print_kernel(k: KernelIR) -> str:
                 lines.append(f"{indent}store.vec4 {st.tensor}[{idx}] = {format_expr(st.value)}")
             elif isinstance(st, SyncThreadsStmt):
                 lines.append(f"{indent}barrier.workgroup()")
+            elif isinstance(st, TileMmaStmt):
+                lines.append(
+                    f"{indent}mma.tile16 {st.c_tensor} = {st.a_tensor} @ {st.b_tensor} "
+                    f"(row0={format_expr(st.row0)}, col0={format_expr(st.col0)}, K={format_expr(st.k_dim)})"
+                )
             elif isinstance(st, ForStmt):
                 lines.append(
                     f"{indent}for {st.var} in range({format_expr(st.start)}, {format_expr(st.stop)}, {st.step}) {{"

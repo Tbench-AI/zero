@@ -118,6 +118,10 @@ def emit_pytorch_cpp(kernel: KernelIR) -> str:
     lines.append(f'    m.def("{kernel.name}", &zero_{kernel.name}_forward, "Verified Tbench Zero `{kernel.name}` kernel");')
     lines.append("}")
     lines.append("")
+    lines.append("TORCH_LIBRARY_FRAGMENT(zero, m) {")
+    lines.append(f'    m.def("{kernel.name}", &zero_{kernel.name}_forward);')
+    lines.append("}")
+    lines.append("")
     return "\n".join(lines)
 
 

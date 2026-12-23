@@ -186,6 +186,7 @@ typedef struct {
     bool uses_bf16;
     bool uses_fp16;
     bool uses_vec4;
+    bool uses_tile_mma;
 } zc_kernel_t;
 
 typedef struct {

@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -33,7 +34,7 @@
 #define ZERO_MKDIR(p) mkdir((p), 0755)
 #endif
 
-#define ZEROC_VERSION "0.3.0-native"
+#define ZEROC_VERSION "0.5.0-native"
 
 static const zc_target_t ALL_TARGETS[] = {
     {"cuda:sm90",    "cuda",   "sm_90",         32, 1024, 49152},
@@ -128,6 +129,7 @@ int main(int argc, char **argv) {
     const char *emit_c = NULL;
     const char *cc_override = NULL;
     const char *runtime_dir = "runtime";
+    bool json_mode = false;
     int passthrough_idx = -1;
 
     for (int i = 2; i < argc; ++i) {
@@ -139,6 +141,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--emit-c") == 0 && i + 1 < argc) emit_c = argv[++i];
         else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) cc_override = argv[++i];
         else if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) runtime_dir = argv[++i];
+        else if (strcmp(argv[i], "--json") == 0) json_mode = true;
     }
 
     if (strcmp(cmd, "version") == 0) {
@@ -214,6 +217,8 @@ int main(int argc, char **argv) {
     }
 
     bool need_verify = (mod_ptr->n_kernels > 0);
+    clock_t t_ver_start = clock();
+    bool verify_ok = true;
     if (need_verify) {
         zero_z3_api_t z3;
         if (!zero_z3_load(&z3, z3_hint)) {
@@ -222,16 +227,24 @@ int main(int argc, char **argv) {
             free(mod_ptr);
             return 2;
         }
-        bool ok = zc_verify_module_native(mod_ptr, tlist, nt, &z3, 3000, strcmp(cmd, "run") == 0);
+        verify_ok = zc_verify_module_native(mod_ptr, tlist, nt, &z3, 3000, strcmp(cmd, "run") == 0 || json_mode);
         zero_z3_unload(&z3);
-        if (!ok) {
+        if (!verify_ok && !(strcmp(cmd, "check") == 0 && json_mode)) {
             zc_module_free(mod_ptr);
             free(mod_ptr);
             return 1;
         }
     }
+    double verify_ms = (double)(clock() - t_ver_start) * 1000.0 / (double)CLOCKS_PER_SEC;
 
     if (strcmp(cmd, "check") == 0) {
+        if (json_mode) {
+            printf("{\"schema\":\"zero.verify/0.1\",\"compiler\":\"zeroc %s\",\"source\":\"%s\",\"passed\":%s,\"verify_ms\":%.2f,\"kernels\":%d,\"targets\":%d}\n",
+                   ZEROC_VERSION, input_path, verify_ok ? "true" : "false", verify_ms, mod_ptr->n_kernels, nt);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
+            return verify_ok ? 0 : 1;
+        }
         if (mod_ptr->n_kernels == 0) {
             printf("ZEROC %s -> OK (%d host fn, %d struct, 0 kernels)\n", input_path, mod_ptr->n_funcs, mod_ptr->n_structs);
         }

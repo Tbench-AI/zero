@@ -44,8 +44,11 @@ from ..ir import (
     SyncThreadsStmt,
     TensorParam,
     TidExpr,
+    TileMmaStmt,
     UnaryOp,
     VarRef,
+    Vec4MaxExpr,
+    Vec4SumExpr,
 )
 from ..targets import TargetSpec
 
@@ -85,7 +88,7 @@ def _linear_offset_c(tp: TensorParam, idx_strs: list[str]) -> str:
 
 
 def _stmt_contains_sync(st: Stmt) -> bool:
-    if isinstance(st, SyncThreadsStmt):
+    if isinstance(st, (SyncThreadsStmt, TileMmaStmt)):
         return True
     if isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
         return True
@@ -167,6 +170,8 @@ class _C11Emitter:
         if isinstance(e, SqrtExpr):
             return f"sqrtf({self.expr(e.value, thread_ctx=thread_ctx)})"
         if isinstance(e, ExpExpr):
+            if e.ty == "vec4_f32":
+                return f"zero_v4_exp({self.expr(e.value, thread_ctx=thread_ctx)})"
             return f"expf({self.expr(e.value, thread_ctx=thread_ctx)})"
         if isinstance(e, LogExpr):
             return f"logf({self.expr(e.value, thread_ctx=thread_ctx)})"
@@ -177,10 +182,20 @@ class _C11Emitter:
         if isinstance(e, AbsExpr):
             return f"fabsf({self.expr(e.value, thread_ctx=thread_ctx)})"
         if isinstance(e, MaxExpr):
+            if e.ty == "vec4_f32":
+                ls = self.expr(e.left, thread_ctx=thread_ctx)
+                rs = self.expr(e.right, thread_ctx=thread_ctx)
+                return f"zero_v4_max({ls}, {rs})" if e.right.ty == "vec4_f32" else f"zero_v4_maxs({ls}, {rs})"
             return f"fmaxf({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
         if isinstance(e, MinExpr):
+            if e.ty == "vec4_f32":
+                ls = self.expr(e.left, thread_ctx=thread_ctx)
+                rs = self.expr(e.right, thread_ctx=thread_ctx)
+                return f"zero_v4_min({ls}, {rs})" if e.right.ty == "vec4_f32" else f"zero_v4_mins({ls}, {rs})"
             return f"fminf({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
         if isinstance(e, UnaryOp):
+            if e.op == "-" and e.ty == "vec4_f32":
+                return f"zero_v4_neg({self.expr(e.operand, thread_ctx=thread_ctx)})"
             op = "!" if e.op == "not" else "-"
             return f"({op}({self.expr(e.operand, thread_ctx=thread_ctx)}))"
         if isinstance(e, SelectExpr):
@@ -205,8 +220,14 @@ class _C11Emitter:
                     fn = {"+": "zero_v4_adds", "-": "zero_v4_subs", "*": "zero_v4_muls", "/": "zero_v4_divs"}[e.op]
                     return f"{fn}({ls}, {rs})"
                 if e.left.ty == "f32" and e.right.ty == "vec4_f32":
-                    fn = {"+": "zero_v4_adds", "*": "zero_v4_muls"}[e.op]
-                    return f"{fn}({rs}, {ls})"
+                    if e.op == "+":
+                        return f"zero_v4_adds({rs}, {ls})"
+                    if e.op == "*":
+                        return f"zero_v4_muls({rs}, {ls})"
+                    if e.op == "-":
+                        return f"zero_v4_ssub({ls}, {rs})"
+                    if e.op == "/":
+                        return f"zero_v4_sdiv({ls}, {rs})"
             return f"(({ls}) {e.op} ({rs}))"
         if isinstance(e, GlobalLoad):
             tp = self.tensors[e.tensor]
@@ -230,6 +251,10 @@ class _C11Emitter:
             return f"zero_load4({e.tensor} + {off})"
         if isinstance(e, Dot4Expr):
             return f"zero_dot4({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
+        if isinstance(e, Vec4MaxExpr):
+            return f"zero_v4_max_elem({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, Vec4SumExpr):
+            return f"zero_v4_sum_elem({self.expr(e.value, thread_ctx=thread_ctx)})"
         raise ValueError(f"Unsupported C11 expression: {e}")
 
     def emit_inner_stmts(self, stmts: list[Stmt] | tuple[Stmt, ...], indent: str) -> list[str]:
@@ -301,6 +326,29 @@ class _C11Emitter:
             if isinstance(st, SyncThreadsStmt):
                 flush_phase()
                 out.append(f"{indent}/* barrier: sync_threads() */")
+            elif isinstance(st, TileMmaStmt):
+                flush_phase()
+                ta = self.tensors[st.a_tensor]
+                tc = self.tensors[st.c_tensor]
+                n_dim_c = _dim_c(tc.shape[1])
+                dec_fn = "zero_bf16_to_f32" if ta.dtype == "bf16" else "zero_fp16_to_f32"
+                out.append(f"{indent}{{ /* verified 16x16x16 hardware-equivalent tile matmul */")
+                out.append(f"{indent}    const int64_t _mr0 = {self.expr(st.row0, thread_ctx=False)};")
+                out.append(f"{indent}    const int64_t _mc0 = {self.expr(st.col0, thread_ctx=False)};")
+                out.append(f"{indent}    const int64_t _mk = {self.expr(st.k_dim, thread_ctx=False)};")
+                out.append(f"{indent}    const uint64_t _mn = {n_dim_c};")
+                out.append(f"{indent}    for (int64_t _ri = 0; _ri < 16; ++_ri) {{")
+                out.append(f"{indent}        for (int64_t _cj = 0; _cj < 16; ++_cj) {{")
+                out.append(f"{indent}            float _acc = 0.0f;")
+                out.append(f"{indent}            for (int64_t _kk = 0; _kk < _mk; ++_kk) {{")
+                out.append(f"{indent}                const float _av = {dec_fn}({st.a_tensor}[(uint64_t)(_mr0 + _ri) * (uint64_t)_mk + (uint64_t)_kk]);")
+                out.append(f"{indent}                const float _bv = {dec_fn}({st.b_tensor}[(uint64_t)_kk * _mn + (uint64_t)(_mc0 + _cj)]);")
+                out.append(f"{indent}                _acc = _acc + _av * _bv;")
+                out.append(f"{indent}            }}")
+                out.append(f"{indent}            {st.c_tensor}[(uint64_t)(_mr0 + _ri) * _mn + (uint64_t)(_mc0 + _cj)] = _acc;")
+                out.append(f"{indent}        }}")
+                out.append(f"{indent}    }}")
+                out.append(f"{indent}}}")
             elif isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
                 flush_phase()
                 w = self.t.subgroup_width
@@ -535,6 +583,16 @@ def emit_c11_source(
         "static ZERO_MAYBE_UNUSED inline float zero_dot4(zero_f32x4 a, zero_f32x4 b) {",
         "    return ((a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w));",
         "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_neg(zero_f32x4 a) { zero_f32x4 r = {-a.x, -a.y, -a.z, -a.w}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_ssub(float s, zero_f32x4 a) { zero_f32x4 r = {s - a.x, s - a.y, s - a.z, s - a.w}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_sdiv(float s, zero_f32x4 a) { zero_f32x4 r = {s / a.x, s / a.y, s / a.z, s / a.w}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_exp(zero_f32x4 a) { zero_f32x4 r = {expf(a.x), expf(a.y), expf(a.z), expf(a.w)}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_max(zero_f32x4 a, zero_f32x4 b) { zero_f32x4 r = {fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), fmaxf(a.w, b.w)}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_maxs(zero_f32x4 a, float s) { zero_f32x4 r = {fmaxf(a.x, s), fmaxf(a.y, s), fmaxf(a.z, s), fmaxf(a.w, s)}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_min(zero_f32x4 a, zero_f32x4 b) { zero_f32x4 r = {fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), fminf(a.w, b.w)}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_mins(zero_f32x4 a, float s) { zero_f32x4 r = {fminf(a.x, s), fminf(a.y, s), fminf(a.z, s), fminf(a.w, s)}; return r; }",
+        "static ZERO_MAYBE_UNUSED inline float zero_v4_max_elem(zero_f32x4 a) { return fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)); }",
+        "static ZERO_MAYBE_UNUSED inline float zero_v4_sum_elem(zero_f32x4 a) { return ((a.x + a.y) + (a.z + a.w)); }",
         "",
     ]
 

@@ -1,0 +1,17 @@
+TILE: const = 16
+
+@kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
+def gemm_wmma(
+    M: dim,
+    N: dim,
+    K: dim,
+    A: In[bf16, M, K],
+    B: In[bf16, K, N],
+    C: Out[f32, M, N],
+):
+    requires(M > 0 and N > 0 and K > 0 and K <= 16384)
+    requires(M % 16 == 0 and N % 16 == 0 and K % 16 == 0)
+    requires(bounded(A, 64.0) and bounded(B, 64.0))
+    row0 = bid(1) * TILE
+    col0 = bid(0) * TILE
+    mma_tile16(C, A, B, row0, col0, K)

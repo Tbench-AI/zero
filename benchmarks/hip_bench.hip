@@ -19,9 +19,13 @@
 
 extern "C" {
 int zero_launch_swiglu(uint64_t N, const float *gate, const float *up, float *out, hipStream_t stream);
+int zero_launch_swiglu_bf16(uint64_t N, const uint16_t *gate, const uint16_t *up, uint16_t *out, hipStream_t stream);
 int zero_launch_add_rms(uint64_t N, uint64_t D, float eps, const float *x, const float *skip, const float *w, float *y, hipStream_t stream);
 int zero_launch_softmax(uint64_t N, uint64_t D, const float *x, float *y, hipStream_t stream);
+int zero_launch_softmax_vec4(uint64_t N, uint64_t D, const float *x, float *y, hipStream_t stream);
 int zero_launch_gemm(uint64_t M, uint64_t N, uint64_t K, const float *A, const float *B, float *C, hipStream_t stream);
+int zero_launch_gemm_wmma(uint64_t M, uint64_t N, uint64_t K, const uint16_t *A, const uint16_t *B, float *C, hipStream_t stream);
+int zero_launch_flash_attn_v2(uint64_t S, float scale, const float *Q, const float *K, const float *V, float *O, hipStream_t stream);
 }
 
 #define HIP_OK(call) do { \
@@ -114,5 +118,60 @@ int main() {
     if (bench_op("gemm", "M=1024,N=1024,K=1024", 2.0 * M * GN * K, (double)(M * K + K * GN + M * GN) * 4.0, 5, 30,
                  [&]() { return zero_launch_gemm(M, GN, K, d_a, d_b, d_c, 0); }) != 0) return 1;
     hipFree(d_a); hipFree(d_b); hipFree(d_c);
+
+    {
+        std::vector<uint16_t> h_bg(N, 0x3F00), h_bu(N, 0x3FA0);
+        uint16_t *d_bg = nullptr, *d_bu = nullptr, *d_bo = nullptr;
+        HIP_OK(hipMalloc(&d_bg, N * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_bu, N * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_bo, N * sizeof(uint16_t)));
+        HIP_OK(hipMemcpy(d_bg, h_bg.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_bu, h_bu.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice));
+        if (bench_op("swiglu_bf16", "N=4194304", (double)N * 5.0, (double)N * 6.0, 10, 50,
+                     [&]() { return zero_launch_swiglu_bf16(N, d_bg, d_bu, d_bo, 0); }) != 0) return 1;
+        hipFree(d_bg); hipFree(d_bu); hipFree(d_bo);
+    }
+
+    {
+        std::vector<float> h_sx(RN * RD, 0.25f);
+        float *d_sx = nullptr, *d_sy = nullptr;
+        HIP_OK(hipMalloc(&d_sx, RN * RD * sizeof(float)));
+        HIP_OK(hipMalloc(&d_sy, RN * RD * sizeof(float)));
+        HIP_OK(hipMemcpy(d_sx, h_sx.data(), RN * RD * sizeof(float), hipMemcpyHostToDevice));
+        if (bench_op("softmax_vec4", "N=4096,D=4096", (double)RN * RD * 5.0, (double)(2 * RN * RD) * 4.0, 10, 50,
+                     [&]() { return zero_launch_softmax_vec4(RN, RD, d_sx, d_sy, 0); }) != 0) return 1;
+        hipFree(d_sx); hipFree(d_sy);
+    }
+
+    {
+        const uint64_t WM = 2048ULL, WN = 2048ULL, WK = 2048ULL;
+        std::vector<uint16_t> h_wa(WM * WK, 0x3E80), h_wb(WK * WN, 0x3F00);
+        uint16_t *d_wa = nullptr, *d_wb = nullptr;
+        float *d_wc = nullptr;
+        HIP_OK(hipMalloc(&d_wa, WM * WK * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_wb, WK * WN * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_wc, WM * WN * sizeof(float)));
+        HIP_OK(hipMemcpy(d_wa, h_wa.data(), WM * WK * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_wb, h_wb.data(), WK * WN * sizeof(uint16_t), hipMemcpyHostToDevice));
+        if (bench_op("gemm_wmma", "M=2048,N=2048,K=2048", 2.0 * WM * WN * WK, (double)(WM * WK + WK * WN) * 2.0 + (double)(WM * WN) * 4.0, 5, 30,
+                     [&]() { return zero_launch_gemm_wmma(WM, WN, WK, d_wa, d_wb, d_wc, 0); }) != 0) return 1;
+        hipFree(d_wa); hipFree(d_wb); hipFree(d_wc);
+    }
+
+    {
+        const uint64_t S = 1024ULL, D = 64ULL;
+        std::vector<float> h_q(S * D, 0.125f), h_k(S * D, 0.125f), h_v(S * D, 0.5f);
+        float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_o = nullptr;
+        HIP_OK(hipMalloc(&d_q, S * D * sizeof(float)));
+        HIP_OK(hipMalloc(&d_k, S * D * sizeof(float)));
+        HIP_OK(hipMalloc(&d_v, S * D * sizeof(float)));
+        HIP_OK(hipMalloc(&d_o, S * D * sizeof(float)));
+        HIP_OK(hipMemcpy(d_q, h_q.data(), S * D * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_k, h_k.data(), S * D * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_v, h_v.data(), S * D * sizeof(float), hipMemcpyHostToDevice));
+        if (bench_op("flash_attn_v2", "S=1024,D=64", 2.0 * S * S * D, (double)(4 * S * D) * 4.0, 5, 30,
+                     [&]() { return zero_launch_flash_attn_v2(S, 0.125f, d_q, d_k, d_v, d_o, 0); }) != 0) return 1;
+        hipFree(d_q); hipFree(d_k); hipFree(d_v); hipFree(d_o);
+    }
     return 0;
 }

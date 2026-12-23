@@ -50,8 +50,11 @@ from ..ir import (
     SyncThreadsStmt,
     TensorParam,
     TidExpr,
+    TileMmaStmt,
     UnaryOp,
     VarRef,
+    Vec4MaxExpr,
+    Vec4SumExpr,
     format_expr,
 )
 from ..targets import TargetSpec
@@ -152,7 +155,7 @@ def _split_and(expr: Expr) -> list[Expr]:
 
 
 def _stmt_contains_sync(st: Stmt) -> bool:
-    if isinstance(st, SyncThreadsStmt):
+    if isinstance(st, (SyncThreadsStmt, TileMmaStmt)):
         return True
     if isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
         return True
@@ -189,7 +192,7 @@ def _expr_references_var(expr: Expr, name: str) -> bool:
             or _expr_references_var(expr.then_expr, name)
             or _expr_references_var(expr.else_expr, name)
         )
-    if isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr, BlockSumExpr, BlockMaxExpr)):
+    if isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr, BlockSumExpr, BlockMaxExpr, Vec4MaxExpr, Vec4SumExpr)):
         return _expr_references_var(expr.value, name)
     if isinstance(expr, CeilDivExpr):
         return _expr_references_var(expr.num, name) or _expr_references_var(expr.den, name)
@@ -247,6 +250,33 @@ def _extract_additive_deltas(stmts: tuple[Stmt, ...], name: str) -> tuple[bool, 
                 deltas.extend(t_d)
                 deltas.extend(e_d)
     return (len(deltas) > 0, unconditional and len(deltas) > 0, deltas)
+
+
+def _extract_contractive_affine(stmts: tuple[Stmt, ...], name: str) -> tuple[bool, bool, Expr | None, Expr | None]:
+    """Match a single unconditional top-level contractive affine update `name = name * alpha + beta`
+    (or `alpha * name + beta` / `beta + name * alpha`) for online-softmax / EMA recurrences."""
+    found: tuple[Expr, Expr] | None = None
+    for st in stmts:
+        if isinstance(st, AssignStmt) and st.target == name:
+            if found is not None:
+                return (False, False, None, None)
+            if isinstance(st.value, BinOp) and st.value.op == "+":
+                for mul_side, beta_side in ((st.value.left, st.value.right), (st.value.right, st.value.left)):
+                    if isinstance(mul_side, BinOp) and mul_side.op == "*" and not _expr_references_var(beta_side, name):
+                        if isinstance(mul_side.left, VarRef) and mul_side.left.name == name and not _expr_references_var(mul_side.right, name):
+                            found = (mul_side.right, beta_side)
+                            break
+                        if isinstance(mul_side.right, VarRef) and mul_side.right.name == name and not _expr_references_var(mul_side.left, name):
+                            found = (mul_side.left, beta_side)
+                            break
+            if found is None:
+                return (False, False, None, None)
+        elif isinstance(st, (ForStmt, IfStmt)):
+            if _collect_assignments_to((st,), name):
+                return (False, False, None, None)
+    if found is None:
+        return (False, False, None, None)
+    return (True, True, found[0], found[1])
 
 
 def _collect_assigned_names(stmts: tuple[Stmt, ...]) -> set[str]:
@@ -412,7 +442,7 @@ def _expr_is_uniform(expr: Expr, uniform_vars: set[str]) -> bool:
             and _expr_is_uniform(expr.then_expr, uniform_vars)
             and _expr_is_uniform(expr.else_expr, uniform_vars)
         )
-    if isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr)):
+    if isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr, Vec4MaxExpr, Vec4SumExpr)):
         return _expr_is_uniform(expr.value, uniform_vars)
     if isinstance(expr, CeilDivExpr):
         return _expr_is_uniform(expr.num, uniform_vars) and _expr_is_uniform(expr.den, uniform_vars)
@@ -688,7 +718,7 @@ def verify_kernel(
             e_p = path_z3 + ([z3.Not(c_z3)] if c_z3 is not None else [])
             _check_int_expr_safety(expr.then_expr, t_p, tracked_ints, cur_int_env, constraints_override=constraints_override)
             _check_int_expr_safety(expr.else_expr, e_p, tracked_ints, cur_int_env, constraints_override=constraints_override)
-        elif isinstance(expr, (CastF32, SqrtExpr, BlockSumExpr)):
+        elif isinstance(expr, (CastF32, SqrtExpr, BlockSumExpr, Vec4MaxExpr, Vec4SumExpr)):
             _check_int_expr_safety(expr.value, path_z3, tracked_ints, cur_int_env, constraints_override=constraints_override)
         elif isinstance(expr, Dot4Expr):
             _check_int_expr_safety(expr.left, path_z3, tracked_ints, cur_int_env, constraints_override=constraints_override)
@@ -1049,6 +1079,21 @@ def verify_kernel(
                 may_inf=ovf,
                 strictly_pos=False,
                 may_zero=True,
+            )
+        if isinstance(expr, Vec4MaxExpr):
+            return _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+        if isinstance(expr, Vec4SumExpr):
+            vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            lo = _f32_down(vb.lo * 4.0) if math.isfinite(vb.lo) else float("-inf")
+            hi = _f32_up(vb.hi * 4.0) if math.isfinite(vb.hi) else float("inf")
+            ovf = math.isinf(lo) or math.isinf(hi) or not vb.is_finite()
+            return _FloatBounds(
+                lo=lo,
+                hi=hi,
+                may_nan=vb.may_nan,
+                may_inf=ovf,
+                strictly_pos=vb.strictly_pos and (not ovf) and lo > 0.0,
+                may_zero=vb.may_zero or lo <= 0.0,
             )
         if isinstance(expr, BlockSumExpr):
             vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
@@ -1940,7 +1985,7 @@ def verify_kernel(
                 phase_accesses,
                 fenv,
             )
-        elif isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr)):
+        elif isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr, Vec4MaxExpr, Vec4SumExpr)):
             if isinstance(expr, CastF32) and expr.value.ty in ("dim", "i32", "i64"):
                 _check_int_expr_safety(expr.value, path_z3, tracked_ints, cur_int_env)
             _walk_expr(
@@ -2092,6 +2137,130 @@ def verify_kernel(
                 _check_barrier_uniformity(st.span, non_uniform_conds, non_uniform_loops, cur_assign_map, "sync_threads")
                 _check_phase_races(current_phase, label="before_barrier")
                 current_phase = []
+
+            elif isinstance(st, TileMmaStmt):
+                nonlocal global_bounds_ok, numeric_ok, used_vector_ops
+                used_vector_ops = True
+                _check_barrier_uniformity(st.span, non_uniform_conds, non_uniform_loops, cur_assign_map, "mma_tile16")
+                _check_phase_races(current_phase, label="before_mma_tile16")
+                current_phase = []
+                if kernel.block_threads < target.subgroup_width or (kernel.block_threads % target.subgroup_width != 0):
+                    global_bounds_ok = False
+                    diagnostics.append(
+                        Diagnostic(
+                            code="Z1501",
+                            category="resources",
+                            message=(
+                                f"`mma_tile16` requires block size to be a positive multiple of target subgroup width "
+                                f"{target.subgroup_width} (got {kernel.block_threads} for `{target.id}`)."
+                            ),
+                            span=st.span,
+                            details={"block_threads": kernel.block_threads, "subgroup_width": target.subgroup_width},
+                            help="Use `block=(64,)` (or any multiple of 64) so both 32-lane CUDA/Metal and 64-lane AMD CDNA3 wavefronts execute cleanly.",
+                        )
+                    )
+                _check_int_expr_safety(st.row0, path_z3, tracked_ints, cur_int_env)
+                _check_int_expr_safety(st.col0, path_z3, tracked_ints, cur_int_env)
+                _check_int_expr_safety(st.k_dim, path_z3, tracked_ints, cur_int_env)
+                tc = tensors[st.c_tensor]
+                ta = tensors[st.a_tensor]
+                tb = tensors[st.b_tensor]
+                row0_z = _encode_int_expr(z3, st.row0, cur_int_env, bid_vars, tid_vars)
+                col0_z = _encode_int_expr(z3, st.col0, cur_int_env, bid_vars, tid_vars)
+                k_z = _encode_int_expr(z3, st.k_dim, cur_int_env, bid_vars, tid_vars)
+                m_c = _dim_z3(z3, tc.shape[0], dim_vars)
+                n_c = _dim_z3(z3, tc.shape[1], dim_vars)
+                m_a = _dim_z3(z3, ta.shape[0], dim_vars)
+                k_a = _dim_z3(z3, ta.shape[1], dim_vars)
+                k_b = _dim_z3(z3, tb.shape[0], dim_vars)
+                n_b = _dim_z3(z3, tb.shape[1], dim_vars)
+                mma_checks = [
+                    ("row0_ge_0", row0_z < 0, "row0 may be negative"),
+                    ("row0_in_C", row0_z + 16 > m_c, "row0 + 16 may exceed C rows"),
+                    ("row0_in_A", row0_z + 16 > m_a, "row0 + 16 may exceed A rows"),
+                    ("col0_ge_0", col0_z < 0, "col0 may be negative"),
+                    ("col0_in_C", col0_z + 16 > n_c, "col0 + 16 may exceed C cols"),
+                    ("col0_in_B", col0_z + 16 > n_b, "col0 + 16 may exceed B cols"),
+                    ("k_pos", k_z <= 0, "K must be > 0"),
+                    ("k_in_A", k_z > k_a, "K may exceed A cols"),
+                    ("k_in_B", k_z > k_b, "K may exceed B rows"),
+                    ("k_mod16", (k_z % 16) != 0, "K must be a multiple of 16 for 16x16x16 Tensor/Matrix Cores"),
+                    ("n_mod16", (n_c % 16) != 0, "N must be a multiple of 16 for 16x16x16 Tensor/Matrix Cores"),
+                    ("m_mod16", (m_c % 16) != 0, "M must be a multiple of 16 for 16x16x16 Tensor/Matrix Cores"),
+                    ("row0_mod16", (row0_z % 16) != 0, "row0 must be a multiple of 16"),
+                    ("col0_mod16", (col0_z % 16) != 0, "col0 must be a multiple of 16"),
+                ]
+                for cname, bad_cond, msg in mma_checks:
+                    qname = _next_q(f"mma_{cname}")
+                    st_m, wit_m, smt_m = check_unsat_or_witness(
+                        z3,
+                        base_constraints + path_z3 + [bad_cond],
+                        tracked_ints,
+                        real_vars,
+                        minimize_keys=min_dims,
+                        timeout_ms=timeout_ms,
+                        obligation_name=qname,
+                    )
+                    smt_queries[qname] = smt_m
+                    if st_m != "unsat":
+                        global_bounds_ok = False
+                        diagnostics.append(
+                            Diagnostic(
+                                code="Z1502",
+                                category="bounds",
+                                message=f"`mma_tile16` precondition failed: {msg}.",
+                                span=st.span,
+                                counterexample=wit_m,
+                                help="Add `requires(M % 16 == 0 and N % 16 == 0 and K % 16 == 0)` and valid tile coordinates.",
+                            )
+                        )
+                        break
+                # Numeric finiteness check for FP32 accumulation over K
+                if st.a_tensor not in bounded_tensors or st.b_tensor not in bounded_tensors:
+                    numeric_ok = False
+                    diagnostics.append(
+                        Diagnostic(
+                            code="Z1302",
+                            category="numerics",
+                            message=f"`mma_tile16` inputs `{st.a_tensor}` and `{st.b_tensor}` require `bounded(...)` assumptions to prove overflow-free FP32 accumulation.",
+                            span=st.span,
+                            help=f"Add `requires(bounded({st.a_tensor}, 64.0) and bounded({st.b_tensor}, 64.0))`.",
+                        )
+                    )
+                else:
+                    st_kbig, wit_k, smt_k = check_unsat_or_witness(
+                        z3,
+                        base_constraints + path_z3 + [k_z > 65536],
+                        tracked_ints,
+                        real_vars,
+                        minimize_keys=min_dims,
+                        timeout_ms=timeout_ms,
+                        obligation_name=_next_q("mma_k_bound"),
+                    )
+                    smt_queries[_next_q("mma_k_bound_log")] = smt_k
+                    if st_kbig != "unsat":
+                        numeric_ok = False
+                        diagnostics.append(
+                            Diagnostic(
+                                code="Z1302",
+                                category="numerics",
+                                message="`mma_tile16` K dimension is unbounded (> 65536); add an upper bound `requires(K <= 16384)` to prove finite FP32 accumulation.",
+                                span=st.span,
+                                counterexample=wit_k,
+                            )
+                        )
+                    else:
+                        max_prod = _f32_up(bounded_tensors[st.a_tensor]) * _f32_up(bounded_tensors[st.b_tensor]) * 65536.0
+                        if math.isinf(max_prod) or max_prod > _F32_MAX:
+                            numeric_ok = False
+                            diagnostics.append(
+                                Diagnostic(
+                                    code="Z1302",
+                                    category="numerics",
+                                    message="`mma_tile16` worst-case FP32 dot product may overflow IEEE-754 binary32.",
+                                    span=st.span,
+                                )
+                            )
 
             elif isinstance(st, ForStmt):
                 loop_counter += 1
@@ -2266,6 +2435,47 @@ def verify_kernel(
                                     may_zero=not pos_accum_ok,
                                 )
                                 joined = widened if pos_accum_ok else _join_float_bounds(pre_fb, widened)
+                                if joined != pre_fb:
+                                    widened_any = True
+                                fenv[k_var] = joined
+                                continue
+
+                        is_ca, ca_uncond, alpha_e, beta_e = _extract_contractive_affine(st.body, k_var)
+                        if is_ca and ca_uncond and alpha_e is not None and beta_e is not None and max_iters is not None and pre_fb.is_finite():
+                            alpha_fb = _eval_float_bounds(
+                                alpha_e, body_fenv, path_z3=path_z3 + loop_constraints, cur_int_env=body_int_env
+                            )
+                            beta_fb = _eval_float_bounds(
+                                beta_e, body_fenv, path_z3=path_z3 + loop_constraints, cur_int_env=body_int_env
+                            )
+                            if (
+                                alpha_fb.is_finite()
+                                and beta_fb.is_finite()
+                                and alpha_fb.lo >= 0.0
+                                and alpha_fb.hi <= 1.0
+                            ):
+                                hi = _f32_up(max(pre_fb.hi, 0.0) + max(beta_fb.hi, 0.0) * max_iters)
+                                pos_ca = (
+                                    loop_always_runs
+                                    and pre_fb.lo >= 0.0
+                                    and beta_fb.lo > 0.0
+                                )
+                                if pos_ca:
+                                    lo = _f32_down(beta_fb.lo)
+                                elif pre_fb.lo >= 0.0 and beta_fb.lo >= 0.0:
+                                    lo = 0.0
+                                else:
+                                    lo = _f32_down(min(pre_fb.lo, 0.0) + min(beta_fb.lo, 0.0) * max_iters)
+                                ovf = math.isinf(lo) or math.isinf(hi)
+                                widened = _FloatBounds(
+                                    lo=lo,
+                                    hi=hi,
+                                    may_nan=pre_fb.may_nan or alpha_fb.may_nan or beta_fb.may_nan,
+                                    may_inf=ovf,
+                                    strictly_pos=pos_ca and (not ovf) and lo > 0.0,
+                                    may_zero=not (pos_ca and (not ovf) and lo > 0.0),
+                                )
+                                joined = widened if (pos_ca and not ovf and lo > 0.0) else _join_float_bounds(pre_fb, widened)
                                 if joined != pre_fb:
                                     widened_any = True
                                 fenv[k_var] = joined

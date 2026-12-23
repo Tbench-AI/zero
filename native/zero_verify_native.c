@@ -691,7 +691,8 @@ static bool expr_is_uniform_native(const zc_vctx_t *vc, const zc_expr_t *e) {
 
 static bool stmt_has_sync_v(const zc_stmt_t *st) {
     if (!st) return false;
-    if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "sync_threads") == 0) return true;
+    if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL &&
+        (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0)) return true;
     if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET) && st->expr && st->expr->kind == ZEX_CALL &&
         (strcmp(st->expr->name, "block_sum") == 0 || strcmp(st->expr->name, "block_max") == 0)) return true;
     if (st->kind == ZST_FOR) {
@@ -789,6 +790,57 @@ static bool extract_additive_deltas(
     }
     *out_uncond = uncond && (*n_deltas > 0);
     return *n_deltas > 0;
+}
+
+static bool extract_contractive_affine(
+    zc_stmt_t *const *stmts,
+    int n,
+    const char *name,
+    const zc_expr_t **out_alpha,
+    const zc_expr_t **out_beta
+) {
+    const zc_expr_t *found_a = NULL;
+    const zc_expr_t *found_b = NULL;
+    int cnt = 0;
+    for (int i = 0; i < n; ++i) {
+        const zc_stmt_t *st = stmts[i];
+        if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET || st->kind == ZST_VAR) && strcmp(st->name, name) == 0) {
+            if (!st->expr || st->expr->kind != ZEX_BINOP || strcmp(st->expr->op, "+") != 0) return false;
+            const zc_expr_t *sides[2] = {st->expr->lhs, st->expr->rhs};
+            bool matched = false;
+            for (int si = 0; si < 2; ++si) {
+                const zc_expr_t *mul = sides[si];
+                const zc_expr_t *other = sides[1 - si];
+                if (mul && mul->kind == ZEX_BINOP && strcmp(mul->op, "*") == 0 && !expr_refs_var(other, name)) {
+                    if (mul->lhs && mul->lhs->kind == ZEX_VAR && strcmp(mul->lhs->name, name) == 0 && !expr_refs_var(mul->rhs, name)) {
+                        found_a = mul->rhs;
+                        found_b = other;
+                        matched = true;
+                        break;
+                    }
+                    if (mul->rhs && mul->rhs->kind == ZEX_VAR && strcmp(mul->rhs->name, name) == 0 && !expr_refs_var(mul->lhs, name)) {
+                        found_a = mul->lhs;
+                        found_b = other;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) return false;
+            cnt++;
+        } else if (st->kind == ZST_FOR) {
+            const zc_expr_t *tmp[4];
+            if (collect_assigns_to(st->then_body, st->n_then, name, tmp, 4) > 0) return false;
+        } else if (st->kind == ZST_IF) {
+            const zc_expr_t *tmp[4];
+            if (collect_assigns_to(st->then_body, st->n_then, name, tmp, 4) > 0) return false;
+            if (collect_assigns_to(st->else_body, st->n_else, name, tmp, 4) > 0) return false;
+        }
+    }
+    if (cnt != 1) return false;
+    *out_alpha = found_a;
+    *out_beta = found_b;
+    return true;
 }
 
 /* --- Pass C: Outward-rounded IEEE-754 f32 interval evaluator --- */
@@ -953,6 +1005,17 @@ static zc_fb_t eval_fbounds(zc_vctx_t *vc, const zc_expr_t *e, bool report_error
             double ma = zc_f32_up(la * ra * 4.0);
             bool ovf = isinf(ma) || ma > ZC_F32_MAX || !fb_is_finite(lb) || !fb_is_finite(rb);
             zc_fb_t r = {same ? 0.0 : -ma, ma, lb.may_nan || rb.may_nan, ovf, false, true};
+            return r;
+        }
+        if (strcmp(e->name, "v4_max") == 0 && e->n_args == 1) {
+            return eval_fbounds(vc, e->args[0], report_errors);
+        }
+        if (strcmp(e->name, "v4_sum") == 0 && e->n_args == 1) {
+            zc_fb_t vb = eval_fbounds(vc, e->args[0], report_errors);
+            double lo = isfinite(vb.lo) ? zc_f32_down(vb.lo * 4.0) : -INFINITY;
+            double hi = isfinite(vb.hi) ? zc_f32_up(vb.hi * 4.0) : INFINITY;
+            bool ovf = isinf(lo) || isinf(hi) || !fb_is_finite(vb);
+            zc_fb_t r = {lo, hi, vb.may_nan, ovf, vb.strictly_pos && !ovf && lo > 0.0, vb.may_zero || lo <= 0.0};
             return r;
         }
         if (strcmp(e->name, "block_sum") == 0 && e->n_args == 1) {
@@ -1399,6 +1462,129 @@ static void check_global_or_shared_access(zc_vctx_t *vc, const char *name, zc_ex
     }
 }
 
+static void emit_dim_ref_smt(const zc_dim_ref_t *dr, zc_sbuf_t *out) {
+    if (dr->is_const) sb_printf(out, "%" PRId64, dr->const_val);
+    else sb_printf(out, "%s", dr->name);
+}
+
+static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
+    if (e->n_args != 6 || e->args[0]->kind != ZEX_VAR || e->args[1]->kind != ZEX_VAR || e->args[2]->kind != ZEX_VAR) {
+        vc->errors++;
+        if (!vc->quiet) {
+            fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16(C, A, B, row0, col0, K)` expects 3 tensor vars and 3 integer dims.\n",
+                    vc->mod->filename, e->line);
+        }
+        return;
+    }
+    if (vc->in_non_uniform ||
+        !expr_is_uniform_native(vc, e->args[3]) ||
+        !expr_is_uniform_native(vc, e->args[4]) ||
+        !expr_is_uniform_native(vc, e->args[5])) {
+        vc->errors++;
+        if (!vc->quiet) {
+            fprintf(stderr, "error[Z1401]: %s:%d: `mma_tile16` must be executed uniformly across the workgroup with uniform tile coordinates.\n",
+                    vc->mod->filename, e->line);
+        }
+    }
+    int64_t bthreads = vc->k->block[0] * (vc->k->n_block > 1 ? vc->k->block[1] : 1);
+    if (bthreads < vc->t->subgroup_width || (bthreads % vc->t->subgroup_width) != 0) {
+        vc->errors++;
+        if (!vc->quiet) {
+            fprintf(stderr, "error[Z1501]: %s:%d: `mma_tile16` requires block size %" PRId64 " to be a positive multiple of subgroup width %d on `%s`.\n",
+                    vc->mod->filename, e->line, bthreads, vc->t->subgroup_width, vc->t->id);
+        }
+    }
+    const zc_param_t *cp = find_kparam(vc->k, e->args[0]->name);
+    const zc_param_t *ap = find_kparam(vc->k, e->args[1]->name);
+    const zc_param_t *bp = find_kparam(vc->k, e->args[2]->name);
+    if (!cp || !ap || !bp || cp->n_dims != 2 || ap->n_dims != 2 || bp->n_dims != 2 || !cp->is_out || ap->is_out || bp->is_out) {
+        vc->errors++;
+        if (!vc->quiet) {
+            fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16` requires 2D Out tensor C and 2D In tensors A, B.\n",
+                    vc->mod->filename, e->line);
+        }
+        return;
+    }
+    check_int_divmod_safety(vc, e->args[3]);
+    check_int_divmod_safety(vc, e->args[4]);
+    check_int_divmod_safety(vc, e->args[5]);
+
+    zc_sbuf_t r_smt, c_smt, k_smt, c_m, c_n, a_m, a_k, b_k, b_n;
+    sb_init(&r_smt); sb_init(&c_smt); sb_init(&k_smt);
+    sb_init(&c_m); sb_init(&c_n); sb_init(&a_m); sb_init(&a_k); sb_init(&b_k); sb_init(&b_n);
+    bool ok_r = emit_smt_int(vc, e->args[3], &r_smt, 0);
+    bool ok_c = emit_smt_int(vc, e->args[4], &c_smt, 0);
+    bool ok_k = emit_smt_int(vc, e->args[5], &k_smt, 0);
+    emit_dim_ref_smt(&cp->dims[0], &c_m);
+    emit_dim_ref_smt(&cp->dims[1], &c_n);
+    emit_dim_ref_smt(&ap->dims[0], &a_m);
+    emit_dim_ref_smt(&ap->dims[1], &a_k);
+    emit_dim_ref_smt(&bp->dims[0], &b_k);
+    emit_dim_ref_smt(&bp->dims[1], &b_n);
+
+    if (!ok_r || !ok_c || !ok_k) {
+        vc->errors++;
+        if (!vc->quiet) {
+            fprintf(stderr, "error[Z1502]: %s:%d: Could not encode `mma_tile16` coordinates into SMT.\n",
+                    vc->mod->filename, e->line);
+        }
+    } else {
+        zc_sbuf_t smt;
+        sb_init(&smt);
+        build_base_smt(vc, &smt, true, true);
+        sb_printf(&smt,
+                  "(assert (or (< %s 0) (< %s 0) (<= %s 0) "
+                  "(not (= (mod %s 16) 0)) (not (= (mod %s 16) 0)) (not (= (mod %s 16) 0)) "
+                  "(not (= (mod %s 16) 0)) (not (= (mod %s 16) 0)) "
+                  "(> (+ %s 16) %s) (> (+ %s 16) %s) "
+                  "(> (+ %s 16) %s) (> (+ %s 16) %s) "
+                  "(> %s %s) (> %s %s)))\n",
+                  r_smt.data, c_smt.data, k_smt.data,
+                  r_smt.data, c_smt.data, k_smt.data,
+                  c_m.data, c_n.data,
+                  r_smt.data, c_m.data, r_smt.data, a_m.data,
+                  c_smt.data, c_n.data, c_smt.data, b_n.data,
+                  k_smt.data, a_k.data, k_smt.data, b_k.data);
+        char model[1024];
+        int st = zero_z3_check_smt2(vc->z3, smt.data, vc->timeout_ms, model, sizeof(model));
+        sb_free(&smt);
+        if (st != ZERO_Z3_UNSAT) {
+            vc->errors++;
+            if (!vc->quiet) {
+                fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16` 16x16x16 bounds or mod-16 alignment precondition failed.\n",
+                        vc->mod->filename, e->line);
+                if (model[0]) fprintf(stderr, "  Z3 counterexample:\n%s\n", model);
+            }
+        }
+
+        double la = 0.0, lb = 0.0;
+        if (!find_bounded_tensor(vc, ap->name, &la) || !find_bounded_tensor(vc, bp->name, &lb)) {
+            vc->errors++;
+            if (!vc->quiet) {
+                fprintf(stderr, "error[Z1302]: %s:%d: `mma_tile16` inputs `%s` and `%s` require `bounded(...)` contracts.\n",
+                        vc->mod->filename, e->line, ap->name, bp->name);
+            }
+        } else {
+            zc_sbuf_t kq;
+            sb_init(&kq);
+            build_base_smt(vc, &kq, true, true);
+            sb_printf(&kq, "(assert (> %s 65536))\n", k_smt.data);
+            int kst = zero_z3_check_smt2(vc->z3, kq.data, vc->timeout_ms, model, sizeof(model));
+            sb_free(&kq);
+            double max_prod = zc_f32_up(la) * zc_f32_up(lb) * 65536.0;
+            if (kst != ZERO_Z3_UNSAT || isinf(max_prod) || max_prod > ZC_F32_MAX) {
+                vc->errors++;
+                if (!vc->quiet) {
+                    fprintf(stderr, "error[Z1302]: %s:%d: `mma_tile16` K dimension (> 65536) or product bound may overflow f32.\n",
+                            vc->mod->filename, e->line);
+                }
+            }
+        }
+    }
+    sb_free(&r_smt); sb_free(&c_smt); sb_free(&k_smt);
+    sb_free(&c_m); sb_free(&c_n); sb_free(&a_m); sb_free(&a_k); sb_free(&b_k); sb_free(&b_n);
+}
+
 static void walk_expr_v(zc_vctx_t *vc, const zc_expr_t *e) {
     if (!e) return;
     if (e->kind == ZEX_INDEX) {
@@ -1409,6 +1595,8 @@ static void walk_expr_v(zc_vctx_t *vc, const zc_expr_t *e) {
             check_global_or_shared_access(vc, e->args[0]->name, &e->args[1], e->n_args - 1, e->line, 4, false);
         } else if (strcmp(e->name, "store4") == 0 && e->n_args >= 3 && e->args[0]->kind == ZEX_VAR) {
             check_global_or_shared_access(vc, e->args[0]->name, &e->args[1], e->n_args - 2, e->line, 4, true);
+        } else if (strcmp(e->name, "mma_tile16") == 0) {
+            check_mma_tile16(vc, e);
         } else if (strcmp(e->name, "sync_threads") == 0 || strcmp(e->name, "block_sum") == 0 || strcmp(e->name, "block_max") == 0) {
             if (vc->in_non_uniform) {
                 vc->errors++;
@@ -1528,7 +1716,8 @@ static void walk_stmts_v(zc_vctx_t *vc, zc_stmt_t *const *stmts, int n) {
             for (int j = 0; j < st->n_indices; ++j) walk_expr_v(vc, st->indices[j]);
         } else if (st->kind == ZST_EXPR) {
             check_nested_reductions(vc, st->expr, false);
-            bool is_sync = st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "sync_threads") == 0;
+            bool is_sync = st->expr && st->expr->kind == ZEX_CALL &&
+                           (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0);
             walk_expr_v(vc, st->expr);
             if (st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "store4") == 0 && st->expr->n_args > 0) {
                 check_float_subexprs(vc, st->expr->args[st->expr->n_args - 1], true);
@@ -1766,6 +1955,33 @@ static void walk_stmts_v(zc_vctx_t *vc, zc_stmt_t *const *stmts, int n) {
                     }
                 }
 
+                const zc_expr_t *ca_alpha = NULL;
+                const zc_expr_t *ca_beta = NULL;
+                if (extract_contractive_affine(st->then_body, st->n_then, vname, &ca_alpha, &ca_beta) &&
+                    has_max_iters && fb_is_finite(pre_fb)) {
+                    zc_fb_t af = eval_fbounds(vc, ca_alpha, false);
+                    zc_fb_t bf = eval_fbounds(vc, ca_beta, false);
+                    if (fb_is_finite(af) && fb_is_finite(bf) && af.lo >= 0.0 && af.hi <= 1.0) {
+                        double hi = zc_f32_up(fmax(pre_fb.hi, 0.0) + fmax(bf.hi, 0.0) * (double)max_iters);
+                        bool pos_ca = loop_always_runs && pre_fb.lo >= 0.0 && bf.lo > 0.0;
+                        double lo;
+                        if (pos_ca) {
+                            lo = zc_f32_down(bf.lo);
+                        } else if (pre_fb.lo >= 0.0 && bf.lo >= 0.0) {
+                            lo = 0.0;
+                        } else {
+                            lo = zc_f32_down(fmin(pre_fb.lo, 0.0) + fmin(bf.lo, 0.0) * (double)max_iters);
+                        }
+                        bool ovf = isinf(lo) || isinf(hi);
+                        bool sp_ok = pos_ca && !ovf && lo > 0.0;
+                        zc_fb_t wid = {lo, hi, pre_fb.may_nan || af.may_nan || bf.may_nan, ovf, sp_ok, !sp_ok};
+                        zc_fb_t joined = sp_ok ? wid : fb_join(pre_fb, wid);
+                        if (!fb_eq(joined, pre_fb)) widened_any = true;
+                        fenv_set(out_fenv, &out_nf, ZC_MAX_ENV, vname, joined);
+                        continue;
+                    }
+                }
+
                 /* General non-additive / unbounded loop mutation -> soundly widen to [-inf, +inf] */
                 zc_fb_t wid = {-INFINITY, INFINITY, post_fb.may_nan || pre_fb.may_nan, true, false, true};
                 if (!fb_eq(wid, pre_fb)) widened_any = true;
@@ -1951,8 +2167,9 @@ bool zc_verify_module_native(
                 vc->errors++;
                 if (!quiet) fprintf(stderr, "error[Z1104]: Workgroup reduction requires block threads multiple of %d on `%s`.\n", t->subgroup_width, t->id);
             }
-            int64_t red_smem = uses_red ? (strcmp(t->backend, "vulkan") == 0 ? bthreads * 4 : (bthreads / t->subgroup_width) * 4) : 0;
-            int64_t tot_smem = user_smem + red_smem;
+            int64_t red_smem = uses_red ? (strcmp(t->backend, "vulkan") == 0 ? 256 : (bthreads / t->subgroup_width) * 4) : 0;
+            int64_t mma_smem = (k->uses_tile_mma && strcmp(t->backend, "metal") == 0) ? 3072 : 0;
+            int64_t tot_smem = user_smem + red_smem + mma_smem;
             if (tot_smem > t->static_shared_limit) {
                 vc->errors++;
                 if (!quiet) fprintf(stderr, "error[Z1102]: Static shared memory %" PRId64 " B exceeds `%s` limit %d B.\n", tot_smem, t->id, t->static_shared_limit);

@@ -1,0 +1,36 @@
+# Verified Single-Pass Online-Softmax Causal FlashAttention-2
+# Uses vectorized load4/dot4 Q*K^T scoring, streaming running-max rescaling,
+# and causal loop bound range(0, qi + 1, 1) with Z3-proved non-zero denominator
+# and overflow-free exp() bounds.
+
+HEAD_DIM: const = 64
+
+@kernel(grid=(S,), block=(HEAD_DIM,))
+def flash_attn_v2(
+    S: dim,
+    scale: f32,
+    Q: In[f32, S, HEAD_DIM],
+    K: In[f32, S, HEAD_DIM],
+    V: In[f32, S, HEAD_DIM],
+    O: Out[f32, S, HEAD_DIM],
+):
+    requires(S > 0 and S <= 2048)
+    requires(isfinite(scale) and scale > 0.0 and scale <= 0.125)
+    requires(bounded(Q, 2.0) and bounded(K, 2.0) and bounded(V, 16.0))
+    qi = bid(0)
+    d = tid(0)
+    m_prev = -32.0
+    l_acc = 0.0
+    out_acc = 0.0
+    for kj in range(0, qi + 1, 1):
+        dot_qk = 0.0
+        for h in range(0, HEAD_DIM, 4):
+            dot_qk = dot_qk + dot4(load4(Q, qi, h), load4(K, kj, h))
+        score = dot_qk * scale
+        m_old = m_prev
+        m_prev = max(m_prev, score)
+        alpha = exp(min(m_old - m_prev, 0.0))
+        p_w = exp(min(score - m_prev, 0.0))
+        l_acc = l_acc * alpha + p_w
+        out_acc = out_acc * alpha + p_w * V[kj, d]
+    O[qi, d] = out_acc / l_acc

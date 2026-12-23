@@ -28,13 +28,14 @@ jobs:
         run: python -W error::SyntaxWarning -m compileall -q src tests examples/interop/python_ctypes_example.py
       - name: Run full pytest suite (frontend, Z3 proofs, all 6 layers, differential tests)
         run: pytest -v
-      - name: Emit all 6-target artifacts for all 10 verified LLM kernels
+      - name: Emit all 6-target artifacts for all 14 verified LLM kernels
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           for k in kernels/*.zero; do
             echo "=== Building $k ==="
             zero build "$k" --target all --out dist_build
           done
+          zero check kernels/gemm_wmma.zero --target all --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['passed'] and d['verify_ms'] >= 0"
       - name: Upload generated native sources for vendor GPU compiler jobs
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
@@ -88,7 +89,27 @@ jobs:
               y[t] = exp(v)
           EOF
           ! ./native/zeroc check /tmp/neg_mulloop.zero --target cuda:sm90
-      - name: Verify and build all 10 LLM kernels across all 6 hardware targets natively (zero Python)
+          cat <<'EOF' > /tmp/neg_mma_align.zero
+          TILE: const = 16
+          @kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
+          def bad_mma_align(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+              requires(M > 0 and N > 0 and K > 0 and K <= 1024 and N % 16 == 0 and K % 16 == 0)
+              requires(bounded(A, 4.0) and bounded(B, 4.0))
+              mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
+          EOF
+          ! ./native/zeroc check /tmp/neg_mma_align.zero --target cuda:sm90
+          cat <<'EOF' > /tmp/neg_mma_div.zero
+          TILE: const = 16
+          @kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
+          def bad_mma_div(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+              requires(M > 0 and N > 0 and K > 0 and K <= 1024 and M % 16 == 0 and N % 16 == 0 and K % 16 == 0)
+              requires(bounded(A, 4.0) and bounded(B, 4.0))
+              if tid(0) < 32:
+                  mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
+          EOF
+          ! ./native/zeroc check /tmp/neg_mma_div.zero --target cuda:sm90
+          ./native/zeroc check kernels/gemm_wmma.zero --target all --json | grep -q '"passed":true'
+      - name: Verify and build all 14 LLM kernels across all 6 hardware targets natively (zero Python)
         env:
           ASAN_OPTIONS: detect_leaks=0
         run: |
@@ -137,15 +158,19 @@ jobs:
           diff -u /tmp/stage3_gen2.c /tmp/stage3_gen3.c
           echo "STAGE-3 FIXED-POINT SELF-HOSTING VERIFIED: Gen2 == Gen3 (0 bytes diff!)"
 
-          # Stage-3 Gen2 (compiled by itself!) verifies real GPU kernels via libz3 & emits 5 hardware targets
+          # Stage-3 Gen2 (compiled by itself!) verifies real GPU kernels via libz3 & emits 5 hardware targets for MULTIPLE distinct kernels
           /tmp/zc_s3_gen2 check kernels/swiglu.zero
+          /tmp/zc_s3_gen2 check kernels/adamw.zero
           ! /tmp/zc_s3_gen2 check examples/unsafe_bounds.zero
           ! /tmp/zc_s3_gen2 check examples/unsafe_barrier.zero
           ! /tmp/zc_s3_gen2 check examples/unsafe_epsilon.zero
           ! /tmp/zc_s3_gen2 check examples/unsafe_exp_overflow.zero
           /tmp/zc_s3_gen2 build kernels/swiglu.zero native_dist_build/stage3_gpu
+          /tmp/zc_s3_gen2 build kernels/adamw.zero native_dist_build/stage3_gpu
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -Inative_dist_build/stage3_gpu -c native_dist_build/stage3_gpu/swiglu.c -o /tmp/s3_swiglu.o
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -Inative_dist_build/stage3_gpu -c native_dist_build/stage3_gpu/adamw_step.c -o /tmp/s3_adamw.o
       - name: Upload native zeroc-emitted GPU sources for all 4 real vendor compiler jobs
         uses: actions/upload-artifact@v4
         with:
@@ -163,7 +188,7 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y clang
       - run: python -m pip install -e ".[verify,test]"
-      - name: Run native C11 differential tests across all 10 LLM kernels (warp=32 and wave=64)
+      - name: Run native C11 differential tests across all 14 LLM kernels (warp=32 and wave=64)
         run: |
           for k in kernels/*.zero; do
             zero test "$k" --backend cpu --cpu-subgroup 32
@@ -171,6 +196,8 @@ jobs:
           zero test kernels/add_rms.zero --backend cpu --cpu-subgroup 64
           zero test kernels/add_rms_bf16.zero --backend cpu --cpu-subgroup 64
           zero test kernels/softmax.zero --backend cpu --cpu-subgroup 64
+          zero test kernels/softmax_vec4.zero --backend cpu --cpu-subgroup 64
+          zero test kernels/gemm_wmma.zero --backend cpu --cpu-subgroup 64
       - name: Compile and execute C11 kernels + zero_tensor runtime + interop example under Clang ASan/UBSan
         run: |
           for k in kernels/*.zero; do
@@ -235,7 +262,7 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 10 CUDA kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real CUDA benchmark harness
+      - name: Compile all 14 CUDA kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real CUDA benchmark harness
         run: |
           nvcc --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
@@ -252,8 +279,10 @@ jobs:
             done
           done
           nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false \
-            benchmarks/cuda_bench.cu native_dist_build/swiglu.sm90.cu native_dist_build/add_rms.sm90.cu \
-            native_dist_build/softmax.sm90.cu native_dist_build/gemm.sm90.cu -o /tmp/cuda_bench
+            benchmarks/cuda_bench.cu native_dist_build/swiglu.sm90.cu native_dist_build/swiglu_bf16.sm90.cu \
+            native_dist_build/add_rms.sm90.cu native_dist_build/softmax.sm90.cu native_dist_build/softmax_vec4.sm90.cu \
+            native_dist_build/gemm.sm90.cu native_dist_build/gemm_wmma.sm90.cu native_dist_build/flash_attn_v2.sm90.cu \
+            -o /tmp/cuda_bench
           ls -lh dist_build/*.o native_dist_build/*.o /tmp/cuda_bench
 
   hip-compile:
@@ -272,7 +301,7 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 10 HIP kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real HIP benchmark harness
+      - name: Compile all 14 HIP kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real HIP benchmark harness
         run: |
           /opt/rocm/bin/hipcc --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
@@ -284,8 +313,10 @@ jobs:
             done
           done
           HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off \
-            benchmarks/hip_bench.hip native_dist_build/swiglu.gfx942.hip native_dist_build/add_rms.gfx942.hip \
-            native_dist_build/softmax.gfx942.hip native_dist_build/gemm.gfx942.hip -o /tmp/hip_bench
+            benchmarks/hip_bench.hip native_dist_build/swiglu.gfx942.hip native_dist_build/swiglu_bf16.gfx942.hip \
+            native_dist_build/add_rms.gfx942.hip native_dist_build/softmax.gfx942.hip native_dist_build/softmax_vec4.gfx942.hip \
+            native_dist_build/gemm.gfx942.hip native_dist_build/gemm_wmma.gfx942.hip native_dist_build/flash_attn_v2.gfx942.hip \
+            -o /tmp/hip_bench
           ls -lh dist_build/*.o native_dist_build/*.o /tmp/hip_bench
 
   vulkan-spirv-compile:
@@ -302,15 +333,15 @@ jobs:
           name: native-zero-generated-sources
           path: native_dist_build
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools
-      - name: Compile all 10 Vulkan GLSL 4.50 compute shaders (Stage-0 + Stage-2 + Stage-3) to SPIR-V
+      - name: Compile all 14 Vulkan GLSL 4.50 compute shaders (Stage-0 + Stage-2 + Stage-3) to SPIR-V (Vulkan 1.2 subgroups)
         run: |
           glslangValidator --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
             echo "=== Vulkan SPIR-V compiling $dir ==="
             for f in "$dir"/*.comp; do
               [ -f "$f" ] || continue
-              echo "glslangValidator -V: $f"
-              glslangValidator -V "$f" -o "${f%.comp}.spv"
+              echo "glslangValidator -V --target-env vulkan1.2: $f"
+              glslangValidator -V --target-env vulkan1.2 "$f" -o "${f%.comp}.spv"
             done
           done
           ls -lh dist_build/*.spv native_dist_build/*.spv native_dist_build/stage3_gpu/*.spv
@@ -328,14 +359,50 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 10 Apple Metal shaders (Python + Native zeroc) to AIR (.air)
+      - name: Compile all 14 Apple Metal shaders (Stage-0 + Stage-2 + Stage-3) to AIR (.air)
         run: |
           xcrun -sdk macosx metal --version
-          for dir in dist_build native_dist_build; do
+          for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
             echo "=== Metal compiling $dir ==="
             for f in "$dir"/*.metal; do
+              [ -f "$f" ] || continue
               echo "metal: $f"
               xcrun -sdk macosx metal -std=metal3.1 -c "$f" -o "${f%.metal}.air"
             done
           done
-          ls -lh dist_build/*.air native_dist_build/*.air
+          ls -lh dist_build/*.air native_dist_build/*.air native_dist_build/stage3_gpu/*.air
+
+  pytorch-custom-op-test:
+    name: PyTorch Zero-Copy custom_op + torch.compile(fullgraph=True)
+    needs: verify-and-unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and tbench-zero
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[verify,test]"
+      - name: Run PyTorch custom_op eager & torch.compile(fullgraph=True) parity suite
+        run: pytest -v tests/test_torch_ops.py
+
+  rust-ffi-crate-test:
+    name: Rust FFI Crate (bindings/rust/tbench-zero cargo test)
+    needs: verify-and-unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zero-generated-sources
+          path: dist_build
+      - name: Run offline Rust FFI crate integration tests
+        env:
+          TBENCH_ZERO_BUILD_DIR: ${{ github.workspace }}/dist_build
+        run: |
+          rustc --version
+          cargo --version
+          cargo test --manifest-path bindings/rust/tbench-zero/Cargo.toml -- --nocapture

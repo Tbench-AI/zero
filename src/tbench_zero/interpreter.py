@@ -50,8 +50,11 @@ from .ir import (
     SyncThreadsStmt,
     TensorParam,
     TidExpr,
+    TileMmaStmt,
     UnaryOp,
     VarRef,
+    Vec4MaxExpr,
+    Vec4SumExpr,
 )
 from .targets import TargetSpec
 
@@ -155,7 +158,7 @@ def _subgroup_max_f32(vals: list[float], w: int) -> float:
 
 
 def _stmt_has_sync(st: Stmt) -> bool:
-    if isinstance(st, SyncThreadsStmt):
+    if isinstance(st, (SyncThreadsStmt, TileMmaStmt)):
         return True
     if isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
         return True
@@ -229,8 +232,10 @@ def simulate_kernel(
             v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
             return _f32(math.sqrt(v))
         if isinstance(e, ExpExpr):
-            v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
-            return _f32(math.exp(v))
+            v = eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)
+            if isinstance(v, tuple):
+                return tuple(_f32(math.exp(_f32(float(x)))) for x in v)
+            return _f32(math.exp(_f32(float(v))))
         if isinstance(e, LogExpr):
             v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
             return _f32(math.log(v))
@@ -244,13 +249,21 @@ def simulate_kernel(
             v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
             return _f32(abs(v))
         if isinstance(e, MaxExpr):
-            a = _f32(float(eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)))
-            b = _f32(float(eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)))
-            return max(a, b)
+            a = eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)
+            b = eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)
+            if isinstance(a, tuple) or isinstance(b, tuple):
+                la = a if isinstance(a, tuple) else (_f32(float(a)),) * 4
+                rb = b if isinstance(b, tuple) else (_f32(float(b)),) * 4
+                return tuple(max(x, y) for x, y in zip(la, rb, strict=True))
+            return max(_f32(float(a)), _f32(float(b)))
         if isinstance(e, MinExpr):
-            a = _f32(float(eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)))
-            b = _f32(float(eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)))
-            return min(a, b)
+            a = eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)
+            b = eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)
+            if isinstance(a, tuple) or isinstance(b, tuple):
+                la = a if isinstance(a, tuple) else (_f32(float(a)),) * 4
+                rb = b if isinstance(b, tuple) else (_f32(float(b)),) * 4
+                return tuple(min(x, y) for x, y in zip(la, rb, strict=True))
+            return min(_f32(float(a)), _f32(float(b)))
         if isinstance(e, IsFiniteExpr):
             v = float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs))
             return math.isfinite(v)
@@ -336,6 +349,12 @@ def simulate_kernel(
             a = eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)
             b = eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)
             return _f32(_f32(_f32(a[0] * b[0]) + _f32(a[1] * b[1])) + _f32(_f32(a[2] * b[2]) + _f32(a[3] * b[3])))
+        if isinstance(e, Vec4MaxExpr):
+            a = eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)
+            return max(max(a[0], a[1]), max(a[2], a[3]))
+        if isinstance(e, Vec4SumExpr):
+            a = eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)
+            return _f32(_f32(a[0] + a[1]) + _f32(a[2] + a[3]))
         if isinstance(e, SharedLoad):
             sh = kernel.shared_map()[e.array]
             idxs = tuple(int(eval_expr(i, env, bx, by, tx, ty, shared_bufs)) for i in e.indices)
@@ -428,6 +447,25 @@ def simulate_kernel(
         for st in stmts:
             if isinstance(st, SyncThreadsStmt):
                 flush()
+            elif isinstance(st, TileMmaStmt):
+                flush()
+                tc = tensors[st.c_tensor]
+                ta = tensors[st.a_tensor]
+                tb = tensors[st.b_tensor]
+                row0 = int(eval_expr(st.row0, envs[0], bx, by, 0, 0, shared_bufs))
+                col0 = int(eval_expr(st.col0, envs[0], bx, by, 0, 0, shared_bufs))
+                k_lim = int(eval_expr(st.k_dim, envs[0], bx, by, 0, 0, shared_bufs))
+                buf_a = args[st.a_tensor]
+                buf_b = args[st.b_tensor]
+                buf_c = args[st.c_tensor]
+                for ri in range(16):
+                    for cj in range(16):
+                        acc = _f32(0.0)
+                        for kk in range(k_lim):
+                            av = _read_elem(ta.dtype, buf_a[flat_index(ta, (row0 + ri, kk))])
+                            bv = _read_elem(tb.dtype, buf_b[flat_index(tb, (kk, col0 + cj))])
+                            acc = _f32(acc + _f32(av * bv))
+                        buf_c[flat_index(tc, (row0 + ri, col0 + cj))] = _write_elem(tc.dtype, acc)
             elif isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
                 flush()
                 vals: list[float] = []

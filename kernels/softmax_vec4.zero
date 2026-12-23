@@ -1,0 +1,28 @@
+T: const = 256
+BLOCK_ELEMS: const = 4 * T
+
+@kernel(grid=(N,), block=(T,))
+def softmax_vec4(
+    N: dim,
+    D: dim,
+    x: In[f32, N, D],
+    y: Out[f32, N, D],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % BLOCK_ELEMS == 0)
+    requires(bounded(x, 32.0))
+    r = bid(0)
+    t = tid(0)
+    local_max = v4_max(load4(x, r, 4 * t))
+    for b in range(BLOCK_ELEMS, D, BLOCK_ELEMS):
+        local_max = max(local_max, v4_max(load4(x, r, b + 4 * t)))
+    m = block_max(local_max)
+    local_sum = 0.0
+    for b in range(0, D, BLOCK_ELEMS):
+        e = exp(min(load4(x, r, b + 4 * t) - m, 0.0))
+        local_sum = local_sum + v4_sum(e)
+    denom = block_sum(local_sum)
+    inv = 1.0 / denom
+    for b in range(0, D, BLOCK_ELEMS):
+        e = exp(min(load4(x, r, b + 4 * t) - m, 0.0))
+        store4(y, r, b + 4 * t, e * inv)

@@ -2,7 +2,7 @@
 
 **Write an AI/GPU kernel once. Prove memory bounds, alignment, integer safety, numerical preconditions, barrier uniformity, and shared-memory race freedom before launch. Compile cleanly to zero-dependency NVIDIA CUDA, AMD ROCm HIP, Apple Silicon Metal, Vulkan SPIR-V, and portable CPU C11.**
 
-Zero (`tbench-zero` v0.3.0) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv`), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+Zero (`tbench-zero` v0.5.0) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
 
 ---
 
@@ -17,22 +17,22 @@ Zero compiles the **verified GPU/CPU kernel and tensor runtime layer** that Pyth
 | **Rust** | Memory-safe systems code | CPU (compiled, no GC) | Ownership/borrow checker eliminates CPU races & UAF | Not built for GPU SIMT semantics (32- vs 64-lane subgroups, LDS budgets, divergent barriers, `NaN`/`exp` overflow proofs) |
 | **CUDA C++ / HIP** | Hand-written GPU kernels | Single vendor (NVIDIA or AMD) | Full hardware control & peak throughput | Unchecked bounds, silent warp-size portability bugs, divergent `__syncthreads()` deadlocks |
 | **OpenAI Triton** | High-level Python GPU DSL | GPU (JIT via LLVM) | Fast authoring & strong auto-scheduling | No static symbolic proof across all shapes, no replayable `.smt2` certificates |
-| **Tbench Zero (`.zero`)** | **Verified multi-vendor AI kernel AOT compiler** | **CUDA (`.cu`), AMD HIP (`.hip`), Apple Metal (`.metal`), Vulkan SPIR-V (`.comp`), CPU C11 (`.c`/`.h`)** | **Z3 SMT + outward-rounded `f32` proofs across all symbolic shapes; `f32`/`bf16`/`fp16` storage; zero-dependency output** | Dedicated Tensor Core (`mma`/`wgmma`) / AMD MFMA lowering & native self-hosted host language are next in v0.3+ (see [LIMITATIONS.md](LIMITATIONS.md)) |
+| **Tbench Zero (`.zero`)** | **Verified multi-vendor AI kernel AOT compiler** | **CUDA (`.cu`), AMD HIP (`.hip`), Apple Metal (`.metal`), Vulkan SPIR-V (`.comp`), CPU C11 (`.c`/`.h`)** | **Z3 SMT + outward-rounded `f32` proofs across all symbolic shapes; `float4`/64-bit BF16 `load4`/`store4`; Z3-proved 16x16x16 Tensor/Matrix Core `mma_tile16` (`wmma` / CDNA3 `mfma` / Metal `simdgroup_matrix`); PyTorch `torch.compile(fullgraph=True)` & Rust FFI; zero-dependency output** | Live H100/MI300X throughput tuning (WGMMA/TMA async pipelining) & full live silicon benchmark numbers are tracked in [LIMITATIONS.md](LIMITATIONS.md) & [Issue #2](https://github.com/Tbench-AI/zero/issues/2) |
 
 Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.comp`, `.c`, and `.h` files with **zero Python or Z3 runtime dependencies**, you keep 100% of the **PyTorch, vLLM, Rust, Go, and C++ ecosystems** and plug verified Zero kernels directly underneath them via `zero bind` (see [docs/INTEROP.md](docs/INTEROP.md)).
 
 ---
 
-## Six-Layer Multi-Vendor AI/ML Ecosystem (Shipped in v0.2.0)
+## Six-Layer Multi-Vendor AI/ML Ecosystem (v0.5.0)
 
 | Layer | CLI / Module | What It Delivers |
 |---|---|---|
-| **1. `zero-core` Multi-Vendor Compiler** | `zero check`, `zero build`, `zero test`, `zero inspect` | 6 hardware backends (`cuda:sm90`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`), `f32`/`bf16`/`fp16` storage with `f32` accumulation, `exp`/`log`/`sin`/`cos`/`abs`/`max`/`min`/`block_max` with outward-rounded IEEE-754 proofs |
-| **2. `zero-kernels` Verified LLM Library** | `kernels/*.zero` (10 kernels) | `add_rms`, `add_rms_bf16`, `gemm`, `gemm_bf16`, `softmax`, `log_softmax`, `swiglu`, `rope`, `flash_attn`, `adamw` — all formally verified across all 6 targets & differentially tested |
-| **3. `zero bind` Ecosystem Interop** | `zero bind <kernel.zero> --lang torch\|rust\|go\|all` | Auto-generates PyTorch CUDA/ROCm C++ extensions (`_torch.cpp` + `_torch.py`), Rust `extern "C"` FFI (`_ffi.rs`), and Go `cgo` (`_cgo.go`) directly from `.zero` kernels |
+| **1. `zero-core` Multi-Vendor Compiler** | `zero check --json`, `zero build`, `zero test`, `native/zeroc` | 6 hardware backends (`cuda:sm90`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`), aligned `float4` / 64-bit `bf16`/`fp16` coalesced `load4`/`store4`, Vulkan 1.2 `GL_KHR_shader_subgroup_arithmetic`, Z3-proved `mma_tile16` (`nvcuda::wmma` / AMD CDNA3 `__builtin_amdgcn_mfma` / Metal `simdgroup_float8x8`), contractive-affine loop bounds, and sub-second `--json` + `verify_ms` diagnostics |
+| **2. `zero-kernels` Verified LLM Library** | `kernels/*.zero` (14 kernels) | `add_rms`, `add_rms_bf16`, `gemm`, `gemm_bf16`, `gemm_wmma` (BF16 Tensor/Matrix Core), `softmax`, `softmax_vec4`, `log_softmax`, `swiglu`, `swiglu_bf16`, `rope`, `flash_attn`, `flash_attn_v2` (single-pass online-softmax causal), `adamw` — all formally verified across all 6 targets & differentially tested |
+| **3. PyTorch, Rust & Go Ecosystem Interop** | `tbench_zero.load_torch_op`, `bindings/rust/tbench-zero/`, `zero bind` | Drop-in zero-copy `torch.library.custom_op` + `register_fake` (`torch.compile(fullgraph=True)` tested in CI), offline-compiling zero-crate Rust FFI crate (`AlignedBuffer<T>` + `cargo test` in CI), and Go `cgo` bindings |
 | **4. `zero grad` + GIL-Free Tensor Runtime** | `zero grad <kernel.zero>`, `runtime/zero_tensor.{h,c}` | Symbolic reverse-mode autodiff emitting Z3-verifiable `.zero` backward kernels + 16-byte aligned zero-dependency C11 `f32`/`bf16`/`fp16` tensor runtime |
-| **5. `zero-dist` Heterogeneous GPU Pooling** | `zero plan`, `tbench_zero.dist` | Pools mixed NVIDIA + AMD + Apple + Vulkan clusters via capacity-weighted micro-batching, VRAM-bounded asymmetric pipeline partitioning, TCP weighted All-Reduce, and DiLoCo outer Nesterov sync |
-| **6. Developer Tooling & Proof Bundles** | `zero lsp`, `zero bench`, `zero eval`, `zero pkg` | VS Code / Cursor LSP server (`editors/vscode/`), reproducible CPU/C11 benchmark harness, RLVR proof-oracle SDK, and SHA-256 + live Z3 `.smt2` proof-carrying package verifier |
+| **5. `zero-dist` Heterogeneous GPU Pooling** | `zero plan`, `runtime/zero_dist.c`, `tbench_zero.dist` | Pools mixed NVIDIA + AMD + Apple + Vulkan clusters via capacity-weighted micro-batching, VRAM-bounded asymmetric pipeline partitioning, live multi-worker C11 TCP All-Reduce/Broadcast/Barrier, and DiLoCo outer Nesterov sync |
+| **6. AI-Agent DX, LSP & Proof Bundles** | `AGENTS.md`, `SKILL.md`, `zero lsp`, `zero pkg` | Machine-readable `--json` diagnostics (`Z1001`–`Z1502`) with `verify_ms` timing for AI coding loops, VS Code / Cursor LSP (`editors/vscode/`), RLVR proof-oracle SDK, and SHA-256 + live Z3 `.smt2` proof bundles |
 
 ---
 
@@ -84,11 +84,15 @@ Every kernel below verifies across all 6 hardware targets and passes offline dif
 | [add_rms_bf16.zero](kernels/add_rms_bf16.zero) | `bf16` | Native `bf16` storage (`uint16_t*` ABI) with strict `f32` accumulation |
 | [gemm.zero](kernels/gemm.zero) | `f32` | 16x16 shared/LDS tiled matrix multiply with proved backedge barrier |
 | [gemm_bf16.zero](kernels/gemm_bf16.zero) | `bf16` | `bf16` storage tiled GEMM with `f32` accumulation |
+| [gemm_wmma.zero](kernels/gemm_wmma.zero) | `bf16 -> f32` | Z3-proved 16x16x16 hardware Tensor/Matrix Core GEMM (`nvcuda::wmma` / CDNA3 `mfma` / Metal `simdgroup_matrix`) |
 | [softmax.zero](kernels/softmax.zero) | `f32` | Numerically stable 2-pass `block_max` + `exp` + `block_sum` row softmax |
+| [softmax_vec4.zero](kernels/softmax_vec4.zero) | `f32` | 128-bit `float4` coalesced `load4`/`store4` + `v4_max`/`v4_sum` row softmax |
 | [log_softmax.zero](kernels/log_softmax.zero) | `f32` | Log-sum-exp fused log-softmax with Z3-proved `log(denom > 0)` |
 | [swiglu.zero](kernels/swiglu.zero) | `f32` | Fused SiLU-gated MLP (`gate / (1 + exp(-gate)) * up`) |
+| [swiglu_bf16.zero](kernels/swiglu_bf16.zero) | `bf16` | 64-bit coalesced `uint64_t` `bf16` `load4`/`store4` fused SiLU-gated MLP |
 | [rope.zero](kernels/rope.zero) | `f32` | Rotary Position Embeddings (`cos`/`sin` pair rotation) |
 | [flash_attn.zero](kernels/flash_attn.zero) | `f32` | Shared-query-cached 2-pass scaled dot-product attention with proved non-zero denominator |
+| [flash_attn_v2.zero](kernels/flash_attn_v2.zero) | `f32` | Single-pass online-softmax causal FlashAttention-2 proved via contractive-affine loop bounds |
 | [adamw.zero](kernels/adamw.zero) | `f32` | Decoupled weight-decay AdamW fused optimizer update |
 
 ---
@@ -154,7 +158,9 @@ Aliases accepted by `--target`: `all`, `cuda`, `hip`, `rocm`, `metal`, `apple`, 
 
 | Document | Contents |
 |---|---|
-| [SPEC.md](SPEC.md) | Formal v0.3 language specification & EBNF grammar (Tier-1 Host Language + Tier-2 Verified `@kernel` Subset), types, ABI & exit codes |
+| [AGENTS.md](AGENTS.md) | AI coding-agent specification: `--json` verification loop, grammar cheat sheet, and `Z1001`–`Z1502` counterexample-to-fix table |
+| [SKILL.md](SKILL.md) | Reusable agent skill for writing, proving, and deploying Zero kernels into PyTorch and Rust |
+| [SPEC.md](SPEC.md) | Formal language specification & EBNF grammar (Tier-1 Host Language + Tier-2 Verified `@kernel` Subset), types, ABI & exit codes |
 | [docs/LANGUAGE.md](docs/LANGUAGE.md) | Complete v0.3 syntax handbook (`fn`/`struct`/`let`/`var`/`while`/`for`/`launch` + `@kernel`) and diagnostic reference (`Z0000`–`Z2002`) |
 | [docs/STDLIB_AND_CLI.md](docs/STDLIB_AND_CLI.md) | Every Tier-1 native built-in (`Tensor`, `StrBuf`, `IVec`, strings, files, CLI args, math) + complete `zeroc` and `zero` CLI reference |
 | [docs/COOKBOOK.md](docs/COOKBOOK.md) | Copy-pasteable recipes: standalone CLI tools, single-file host+kernel apps, portable Softmax, autodiff/bindings, and Stage-2 bootstrap |

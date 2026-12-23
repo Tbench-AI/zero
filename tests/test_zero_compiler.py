@@ -439,3 +439,90 @@ def k(x: In[f32, 1], y: Out[f32, 1]):
     assert verify_module(uni_sync, resolve_targets("cpu:c11"))["passed"] is True
     c11_uni = emit_c11_source(uni_sync.kernels[0], resolve_targets("cpu:c11")[0])
     assert "_v_a[0]" in c11_uni
+
+
+def test_v05_vectorized_wmma_and_flash_attn_v2_verification_and_codegen() -> None:
+    targets = resolve_targets("all")
+    for kname in ("swiglu_bf16.zero", "softmax_vec4.zero", "gemm_wmma.zero", "flash_attn_v2.zero"):
+        mod = parse_zero_file(REPO_ROOT / "kernels" / kname)
+        res = verify_module(mod, targets)
+        assert res["passed"] is True, f"{kname} failed Z3 verification: {res}"
+
+    # Verify real hardware lowering across all 5 backends for gemm_wmma
+    wmma_k = parse_zero_file(REPO_ROOT / "kernels" / "gemm_wmma.zero").kernels[0]
+    cu_src = emit_gpu_source(wmma_k, resolve_targets("cuda:sm90")[0])
+    hip_src = emit_gpu_source(wmma_k, resolve_targets("hip:gfx942")[0])
+    from tbench_zero.codegen import emit_metal_source, emit_vulkan_source
+    mtl_src = emit_metal_source(wmma_k, resolve_targets("metal:apple")[0])
+    vk_src = emit_vulkan_source(wmma_k, resolve_targets("vulkan:spirv")[0])
+    assert "nvcuda::wmma::mma_sync" in cu_src
+    assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in hip_src
+    assert "simdgroup_multiply_accumulate" in mtl_src
+    assert "verified 16x16x16 tile matmul" in vk_src
+
+    # Verify Vulkan subgroup arithmetic & CUDA/HIP aligned float4 loads on softmax_vec4
+    sm4_k = parse_zero_file(REPO_ROOT / "kernels" / "softmax_vec4.zero").kernels[0]
+    sm4_cu = emit_gpu_source(sm4_k, resolve_targets("cuda:sm90")[0])
+    sm4_vk = emit_vulkan_source(sm4_k, resolve_targets("vulkan:spirv")[0])
+    assert "reinterpret_cast<const float4*>" in sm4_cu
+    assert "GL_KHR_shader_subgroup_arithmetic" in sm4_vk
+    assert "subgroupAdd(" in sm4_vk
+    assert "subgroupMax(" in sm4_vk
+
+
+def test_v05_mma_tile16_negative_counterexamples() -> None:
+    # 1. Missing K % 16 == 0 -> Z1502
+    bad_k_mod = """
+TILE: const = 16
+@kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
+def bad_wmma_k(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 1024)
+    requires(M % 16 == 0 and N % 16 == 0)
+    requires(bounded(A, 16.0) and bounded(B, 16.0))
+    mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
+"""
+    r1 = verify_module(parse_zero_source(bad_k_mod), resolve_targets("cuda:sm90"))
+    assert r1["passed"] is False
+    assert any(d["code"] == "Z1502" for d in r1["reports"][0]["diagnostics"])
+
+    # 2. Block size 32 fails on AMD 64-lane CDNA3 wavefront -> Z1501
+    bad_block = """
+TILE: const = 16
+@kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(32,))
+def bad_wmma_blk(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 1024)
+    requires(M % 16 == 0 and N % 16 == 0 and K % 16 == 0)
+    requires(bounded(A, 16.0) and bounded(B, 16.0))
+    mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
+"""
+    r2 = verify_module(parse_zero_source(bad_block), resolve_targets("hip:gfx942"))
+    assert r2["passed"] is False
+    assert any(d["code"] == "Z1501" for d in r2["reports"][0]["diagnostics"])
+
+    # 3. Divergent mma_tile16 inside thread-dependent if -> Z1401
+    bad_div = """
+TILE: const = 16
+@kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
+def bad_wmma_div(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 1024)
+    requires(M % 16 == 0 and N % 16 == 0 and K % 16 == 0)
+    requires(bounded(A, 16.0) and bounded(B, 16.0))
+    if tid(0) < 32:
+        mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
+"""
+    r3 = verify_module(parse_zero_source(bad_div), resolve_targets("cuda:sm90"))
+    assert r3["passed"] is False
+    assert any(d["code"] == "Z1401" for d in r3["reports"][0]["diagnostics"])
+
+    # 4. Missing bounded(...) on A/B -> Z1302
+    bad_bnd = """
+TILE: const = 16
+@kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
+def bad_wmma_bnd(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 1024)
+    requires(M % 16 == 0 and N % 16 == 0 and K % 16 == 0)
+    mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
+"""
+    r4 = verify_module(parse_zero_source(bad_bnd), resolve_targets("cuda:sm90"))
+    assert r4["passed"] is False
+    assert any(d["code"] == "Z1302" for d in r4["reports"][0]["diagnostics"])

@@ -9,6 +9,7 @@ import math
 import random
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -56,9 +57,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
     mod = parse_zero_file(Path(args.path))
     targets = resolve_targets(args.target, cpu_subgroup=args.cpu_subgroup)
     res = verify_module(mod, targets, timeout_ms=args.timeout_ms)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     if args.dump_smt:
         smt_dir = Path(args.dump_smt)
@@ -73,10 +76,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
         "source": res["source"],
         "status": res["status"],
         "passed": res["passed"],
+        "verify_ms": elapsed_ms,
         "reports": [_strip_internal(r) for r in res["reports"]],
     }
 
-    if args.format == "json":
+    if args.format == "json" or getattr(args, "json", False):
         text = json.dumps(public, indent=2) + "\n"
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
@@ -300,10 +304,10 @@ def _run_differential_for_kernel(
             notes.append(f"PASS add_rms_bf16 (bf16 storage + f32 accum, max_abs_err={err:.3e})")
             return True, notes
 
-        if k.name in ("gemm", "gemm_bf16"):
-            shapes = [(1, 1, 1), (17, 15, 33)]
+        if k.name in ("gemm", "gemm_bf16", "gemm_wmma"):
+            shapes = [(16, 16, 16), (32, 48, 32)] if k.name == "gemm_wmma" else [(1, 1, 1), (17, 15, 33)]
             worst = 0.0
-            is_bf16 = k.name == "gemm_bf16"
+            is_bf16 = k.name in ("gemm_bf16", "gemm_wmma")
             for M, N, K in shapes:
                 A_raw = [rng.uniform(-1.5, 1.5) for _ in range(M * K)]
                 B_raw = [rng.uniform(-1.5, 1.5) for _ in range(K * N)]
@@ -333,11 +337,11 @@ def _run_differential_for_kernel(
                 worst = max(worst, err)
                 if err > 1e-4 or any(not math.isfinite(a) for a in C):
                     return False, notes + [f"FAIL {k.name} ({M},{N},{K}) max_abs_err={err:.3e}"]
-            notes.append(f"PASS {k.name} ({len(shapes)} shapes including partial tiles, max_abs_err={worst:.3e})")
+            notes.append(f"PASS {k.name} ({len(shapes)} shapes, max_abs_err={worst:.3e})")
             return True, notes
 
-        if k.name in ("softmax", "log_softmax"):
-            N, D = 2, 512
+        if k.name in ("softmax", "softmax_vec4", "log_softmax"):
+            N, D = 2, (1024 if k.name == "softmax_vec4" else 512)
             x = [rng.uniform(-4.0, 4.0) for _ in range(N * D)]
             y = [0.0] * (N * D)
             if lib is not None:
@@ -351,11 +355,36 @@ def _run_differential_for_kernel(
             else:
                 xk, yk = ("logits", "out") if k.name == "log_softmax" else ("x", "y")
                 simulate_kernel(k, {"N": N, "D": D, xk: x, yk: y}, subgroup_width=subgroup_width)
-            ref = _ref_softmax(x, N, D) if k.name == "softmax" else _ref_log_softmax(x, N, D)
+            ref = _ref_softmax(x, N, D) if k.name in ("softmax", "softmax_vec4") else _ref_log_softmax(x, N, D)
             err = max(abs(a - b) for a, b in zip(y, ref, strict=True))
             if err > 1e-5:
                 return False, notes + [f"FAIL {k.name} max_abs_err={err:.3e}"]
             notes.append(f"PASS {k.name} (N={N}, D={D}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "swiglu_bf16":
+            N = 1024
+            g_u16 = [f32_to_bf16_u16(rng.uniform(-4.0, 4.0)) for _ in range(N)]
+            u_u16 = [f32_to_bf16_u16(rng.uniform(-3.0, 3.0)) for _ in range(N)]
+            o_u16 = [0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_swiglu_bf16_cpu")
+                cg, cu, co = (ctypes.c_uint16 * N)(*g_u16), (ctypes.c_uint16 * N)(*u_u16), (ctypes.c_uint16 * N)()
+                rc = fn(N, cg, cu, co)
+                if rc != 0:
+                    return False, notes + [f"FAIL swiglu_bf16 rc={rc}"]
+                o_f = [bf16_u16_to_f32(v) for v in co]
+            else:
+                simulate_kernel(k, {"N": N, "gate": g_u16, "up": u_u16, "out": o_u16}, subgroup_width=subgroup_width)
+                o_f = [bf16_u16_to_f32(v) for v in o_u16]
+            ref = [
+                (bf16_u16_to_f32(gv) / (1.0 + math.exp(-bf16_u16_to_f32(gv)))) * bf16_u16_to_f32(uv)
+                for gv, uv in zip(g_u16, u_u16, strict=True)
+            ]
+            err = max(abs(a - b) for a, b in zip(o_f, ref, strict=True))
+            if err > 3.5e-2:
+                return False, notes + [f"FAIL swiglu_bf16 max_abs_err={err:.3e}"]
+            notes.append(f"PASS swiglu_bf16 (N={N}, max_abs_err={err:.3e})")
             return True, notes
 
         if k.name == "swiglu":
@@ -451,6 +480,43 @@ def _run_differential_for_kernel(
             if err > 1e-5:
                 return False, notes + [f"FAIL flash_attn_row max_abs_err={err:.3e}"]
             notes.append(f"PASS flash_attn_row (S={S}, D={D}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "flash_attn_v2":
+            S, D = 12, 64
+            scale = 1.0 / math.sqrt(D)
+            Q = [rng.uniform(-1.0, 1.0) for _ in range(S * D)]
+            K = [rng.uniform(-1.0, 1.0) for _ in range(S * D)]
+            V = [rng.uniform(-1.0, 1.0) for _ in range(S * D)]
+            O = [0.0] * (S * D)
+            if lib is not None:
+                fn = getattr(lib, "zero_flash_attn_v2_cpu")
+                co = (ctypes.c_float * (S * D))()
+                rc = fn(
+                    S,
+                    scale,
+                    (ctypes.c_float * (S * D))(*Q),
+                    (ctypes.c_float * (S * D))(*K),
+                    (ctypes.c_float * (S * D))(*V),
+                    co,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL flash_attn_v2 rc={rc}"]
+                O = list(co)
+            else:
+                simulate_kernel(k, {"S": S, "scale": scale, "Q": Q, "K": K, "V": V, "O": O}, subgroup_width=subgroup_width)
+            ref = [0.0] * (S * D)
+            for qi in range(S):
+                scores = [sum(Q[qi * D + h] * K[kj * D + h] for h in range(D)) * scale for kj in range(qi + 1)]
+                m = max(scores)
+                ws = [math.exp(sc - m) for sc in scores]
+                denom = sum(ws)
+                for d in range(D):
+                    ref[qi * D + d] = sum(ws[kj] * V[kj * D + d] for kj in range(qi + 1)) / denom
+            err = max(abs(a - b) for a, b in zip(O, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL flash_attn_v2 max_abs_err={err:.3e}"]
+            notes.append(f"PASS flash_attn_v2 (causal online-softmax S={S}, D={D}, max_abs_err={err:.3e})")
             return True, notes
 
         if k.name == "adamw_step":
@@ -638,6 +704,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--cpu-subgroup", type=int, choices=[32, 64], default=32)
     p_chk.add_argument("--timeout-ms", type=int, default=3000)
     p_chk.add_argument("--format", choices=["text", "json"], default="text")
+    p_chk.add_argument("--json", action="store_true", help="Shorthand for --format json (AI-agent machine-readable diagnostics).")
     p_chk.add_argument("--out", help="Optional output file path.")
     p_chk.add_argument("--dump-smt", help="Optional directory to write replayable .smt2 solver queries.")
     p_chk.set_defaults(func=_cmd_check)

@@ -24,9 +24,13 @@
 
 extern "C" {
 int zero_launch_swiglu(uint64_t N, const float *gate, const float *up, float *out, cudaStream_t stream);
+int zero_launch_swiglu_bf16(uint64_t N, const uint16_t *gate, const uint16_t *up, uint16_t *out, cudaStream_t stream);
 int zero_launch_add_rms(uint64_t N, uint64_t D, float eps, const float *x, const float *skip, const float *w, float *y, cudaStream_t stream);
 int zero_launch_softmax(uint64_t N, uint64_t D, const float *x, float *y, cudaStream_t stream);
+int zero_launch_softmax_vec4(uint64_t N, uint64_t D, const float *x, float *y, cudaStream_t stream);
 int zero_launch_gemm(uint64_t M, uint64_t N, uint64_t K, const float *A, const float *B, float *C, cudaStream_t stream);
+int zero_launch_gemm_wmma(uint64_t M, uint64_t N, uint64_t K, const uint16_t *A, const uint16_t *B, float *C, cudaStream_t stream);
+int zero_launch_flash_attn_v2(uint64_t S, float scale, const float *Q, const float *K, const float *V, float *O, cudaStream_t stream);
 }
 
 #define CUDA_OK(call) do { \
@@ -147,6 +151,67 @@ int main() {
         if (bench_op("gemm", "M=1024,N=1024,K=1024", 2.0 * M * N * K, (double)(M * K + K * N + M * N) * 4.0, 5, 30,
                      [&]() { return zero_launch_gemm(M, N, K, d_a, d_b, d_c, 0); }) != 0) return 1;
         cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
+    }
+
+    /* 5. Vectorized BF16 SwiGLU (64-bit coalesced load4/store4): N = 4,194,304 */
+    {
+        const uint64_t N = 4194304ULL;
+        std::vector<uint16_t> h_g(N, 0x3F00), h_u(N, 0x3FA0); /* 0.5, 1.25 in bf16 */
+        uint16_t *d_g = nullptr, *d_u = nullptr, *d_o = nullptr;
+        CUDA_OK(cudaMalloc(&d_g, N * sizeof(uint16_t)));
+        CUDA_OK(cudaMalloc(&d_u, N * sizeof(uint16_t)));
+        CUDA_OK(cudaMalloc(&d_o, N * sizeof(uint16_t)));
+        CUDA_OK(cudaMemcpy(d_g, h_g.data(), N * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_u, h_u.data(), N * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        if (bench_op("swiglu_bf16", "N=4194304", (double)N * 5.0, (double)N * 6.0, 10, 50,
+                     [&]() { return zero_launch_swiglu_bf16(N, d_g, d_u, d_o, 0); }) != 0) return 1;
+        cudaFree(d_g); cudaFree(d_u); cudaFree(d_o);
+    }
+
+    /* 6. Vectorized float4 Softmax: N = 4096 rows, D = 4096 */
+    {
+        const uint64_t N = 4096ULL, D = 4096ULL;
+        std::vector<float> h_x(N * D, 0.25f);
+        float *d_x = nullptr, *d_y = nullptr;
+        CUDA_OK(cudaMalloc(&d_x, N * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_y, N * D * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_x, h_x.data(), N * D * sizeof(float), cudaMemcpyHostToDevice));
+        if (bench_op("softmax_vec4", "N=4096,D=4096", (double)N * D * 5.0, (double)(2 * N * D) * 4.0, 10, 50,
+                     [&]() { return zero_launch_softmax_vec4(N, D, d_x, d_y, 0); }) != 0) return 1;
+        cudaFree(d_x); cudaFree(d_y);
+    }
+
+    /* 7. BF16 Tensor Core WMMA GEMM (mma_tile16): M=2048, N=2048, K=2048 */
+    {
+        const uint64_t M = 2048ULL, N = 2048ULL, K = 2048ULL;
+        std::vector<uint16_t> h_a(M * K, 0x3E80), h_b(K * N, 0x3F00); /* 0.25, 0.5 in bf16 */
+        uint16_t *d_a = nullptr, *d_b = nullptr;
+        float *d_c = nullptr;
+        CUDA_OK(cudaMalloc(&d_a, M * K * sizeof(uint16_t)));
+        CUDA_OK(cudaMalloc(&d_b, K * N * sizeof(uint16_t)));
+        CUDA_OK(cudaMalloc(&d_c, M * N * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_a, h_a.data(), M * K * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_b, h_b.data(), K * N * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        if (bench_op("gemm_wmma", "M=2048,N=2048,K=2048", 2.0 * M * N * K, (double)(M * K + K * N) * 2.0 + (double)(M * N) * 4.0, 5, 30,
+                     [&]() { return zero_launch_gemm_wmma(M, N, K, d_a, d_b, d_c, 0); }) != 0) return 1;
+        cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
+    }
+
+    /* 8. Single-Pass Online-Softmax Causal FlashAttention-2: S=1024, D=64 */
+    {
+        const uint64_t S = 1024ULL, D = 64ULL;
+        std::vector<float> h_q(S * D, 0.125f), h_k(S * D, 0.125f), h_v(S * D, 0.5f);
+        float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_o = nullptr;
+        CUDA_OK(cudaMalloc(&d_q, S * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_k, S * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_v, S * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_o, S * D * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_q, h_q.data(), S * D * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_k, h_k.data(), S * D * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_v, h_v.data(), S * D * sizeof(float), cudaMemcpyHostToDevice));
+        if (bench_op("flash_attn_v2", "S=1024,D=64", 2.0 * S * S * D, (double)(4 * S * D) * 4.0, 5, 30,
+                     [&]() { return zero_launch_flash_attn_v2(S, 0.125f, d_q, d_k, d_v, d_o, 0); }) != 0) return 1;
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
     }
 
     return 0;

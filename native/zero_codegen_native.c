@@ -143,6 +143,8 @@ static zc_type_t kc_infer_ty(const zc_kc_t *kc, const zc_expr_t *e) {
     if (e->kind == ZEX_CALL) {
         if (strcmp(e->name, "bid") == 0 || strcmp(e->name, "tid") == 0 || strcmp(e->name, "ceildiv") == 0) return ZTY_I64;
         if (strcmp(e->name, "load4") == 0) return ZTY_VEC4_F32;
+        if ((strcmp(e->name, "exp") == 0 || strcmp(e->name, "min") == 0 || strcmp(e->name, "max") == 0) &&
+            e->n_args >= 1 && kc_infer_ty(kc, e->args[0]) == ZTY_VEC4_F32) return ZTY_VEC4_F32;
         return ZTY_F32;
     }
     if (e->kind == ZEX_UNARY) return strcmp(e->op, "not") == 0 ? ZTY_BOOL : kc_infer_ty(kc, e->lhs);
@@ -185,7 +187,8 @@ static void kc_collect_locals(zc_kc_t *kc, zc_stmt_t *const *stmts, int n) {
 
 static bool kc_stmt_has_sync(const zc_stmt_t *st) {
     if (!st) return false;
-    if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "sync_threads") == 0) return true;
+    if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL &&
+        (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0)) return true;
     if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET) && st->expr && st->expr->kind == ZEX_CALL &&
         (strcmp(st->expr->name, "block_sum") == 0 || strcmp(st->expr->name, "block_max") == 0)) return true;
     if (st->kind == ZST_FOR) {
@@ -239,6 +242,9 @@ static void kc_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, FILE *out, bool 
         if (strcmp(e->name, "f32") == 0 && e->n_args == 1) {
             fputs("((float)(", out); kc_emit_expr(kc, e->args[0], out, thread_ctx); fputs("))", out); return;
         }
+        if (strcmp(e->name, "exp") == 0 && e->n_args == 1 && kc_infer_ty(kc, e->args[0]) == ZTY_VEC4_F32) {
+            fputs("zero_nc_v4_exp(", out); kc_emit_expr(kc, e->args[0], out, thread_ctx); fputc(')', out); return;
+        }
         const char *mfn = NULL;
         if (strcmp(e->name, "sqrt") == 0) mfn = "sqrtf";
         else if (strcmp(e->name, "exp") == 0) mfn = "expf";
@@ -250,7 +256,13 @@ static void kc_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, FILE *out, bool 
             fprintf(out, "%s(", mfn); kc_emit_expr(kc, e->args[0], out, thread_ctx); fputc(')', out); return;
         }
         if ((strcmp(e->name, "max") == 0 || strcmp(e->name, "min") == 0) && e->n_args == 2) {
-            fprintf(out, "%s(", strcmp(e->name, "max") == 0 ? "fmaxf" : "fminf");
+            bool is_mx = (strcmp(e->name, "max") == 0);
+            if (kc_infer_ty(kc, e->args[0]) == ZTY_VEC4_F32) {
+                bool r_v4 = (kc_infer_ty(kc, e->args[1]) == ZTY_VEC4_F32);
+                fprintf(out, "%s(", is_mx ? (r_v4 ? "zero_nc_v4_max" : "zero_nc_v4_maxs") : (r_v4 ? "zero_nc_v4_min" : "zero_nc_v4_mins"));
+            } else {
+                fprintf(out, "%s(", is_mx ? "fmaxf" : "fminf");
+            }
             kc_emit_expr(kc, e->args[0], out, thread_ctx); fputs(", ", out);
             kc_emit_expr(kc, e->args[1], out, thread_ctx); fputc(')', out); return;
         }
@@ -258,6 +270,10 @@ static void kc_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, FILE *out, bool 
             fputs("zero_nc_dot4(", out);
             kc_emit_expr(kc, e->args[0], out, thread_ctx); fputs(", ", out);
             kc_emit_expr(kc, e->args[1], out, thread_ctx); fputc(')', out); return;
+        }
+        if ((strcmp(e->name, "v4_max") == 0 || strcmp(e->name, "v4_sum") == 0) && e->n_args == 1) {
+            fprintf(out, "%s(", strcmp(e->name, "v4_max") == 0 ? "zero_nc_v4_max_elem" : "zero_nc_v4_sum_elem");
+            kc_emit_expr(kc, e->args[0], out, thread_ctx); fputc(')', out); return;
         }
         if (strcmp(e->name, "load4") == 0 && e->n_args >= 2 && e->args[0]->kind == ZEX_VAR) {
             const zc_param_t *tp = k_find_param(kc->k, e->args[0]->name);
@@ -305,6 +321,9 @@ static void kc_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, FILE *out, bool 
         }
     }
     if (e->kind == ZEX_UNARY) {
+        if (strcmp(e->op, "-") == 0 && kc_infer_ty(kc, e->lhs) == ZTY_VEC4_F32) {
+            fputs("zero_nc_v4_neg(", out); kc_emit_expr(kc, e->lhs, out, thread_ctx); fputc(')', out); return;
+        }
         fprintf(out, "(%s(", strcmp(e->op, "not") == 0 ? "!" : "-");
         kc_emit_expr(kc, e->lhs, out, thread_ctx);
         fputs("))", out);
@@ -328,12 +347,16 @@ static void kc_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, FILE *out, bool 
                 else if (strcmp(e->op, "-") == 0) vfn = "zero_nc_v4_sub";
                 else if (strcmp(e->op, "*") == 0) vfn = "zero_nc_v4_mul";
                 else vfn = "zero_nc_v4_div";
-            } else {
-                swap = (lt != ZTY_VEC4_F32);
+            } else if (lt == ZTY_VEC4_F32) {
                 if (strcmp(e->op, "+") == 0) vfn = "zero_nc_v4_adds";
                 else if (strcmp(e->op, "-") == 0) vfn = "zero_nc_v4_subs";
                 else if (strcmp(e->op, "*") == 0) vfn = "zero_nc_v4_muls";
                 else vfn = "zero_nc_v4_divs";
+            } else {
+                if (strcmp(e->op, "+") == 0) { vfn = "zero_nc_v4_adds"; swap = true; }
+                else if (strcmp(e->op, "*") == 0) { vfn = "zero_nc_v4_muls"; swap = true; }
+                else if (strcmp(e->op, "-") == 0) { vfn = "zero_nc_v4_ssub"; }
+                else { vfn = "zero_nc_v4_sdiv"; }
             }
             fprintf(out, "%s(", vfn);
             kc_emit_expr(kc, swap ? e->rhs : e->lhs, out, thread_ctx);
@@ -447,6 +470,32 @@ static void kc_emit_phased(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, FILE *ou
         if (!st) break;
         if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "sync_threads") == 0) {
             fprintf(out, "%*s/* sync_threads() */\n", ind, "");
+        } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+            const zc_expr_t *ce = st->expr;
+            const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
+            const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
+            const zc_param_t *tb = k_find_param(kc->k, ce->args[2]->name);
+            const char *dec = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_nc_bf16_to_f32" : "zero_nc_fp16_to_f32";
+            fprintf(out, "%*s{\n%*s    const int64_t _mr0 = ", ind, "", ind, ""); kc_emit_expr(kc, ce->args[3], out, false);
+            fprintf(out, ";\n%*s    const int64_t _mc0 = ", ind, ""); kc_emit_expr(kc, ce->args[4], out, false);
+            fprintf(out, ";\n%*s    const int64_t _mk = ", ind, ""); kc_emit_expr(kc, ce->args[5], out, false);
+            fprintf(out, ";\n%*s    const uint64_t _mn = ", ind, "");
+            if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64 "ULL", tc->dims[1].const_val);
+            else fprintf(out, "(uint64_t)(%s)", tc ? tc->dims[1].name : "0");
+            fprintf(out, ";\n"
+                "%*s    for (int64_t _ri = 0; _ri < 16; ++_ri) {\n"
+                "%*s        for (int64_t _cj = 0; _cj < 16; ++_cj) {\n"
+                "%*s            float _acc = 0.0f;\n"
+                "%*s            for (int64_t _kk = 0; _kk < _mk; ++_kk) {\n"
+                "%*s                _acc = _acc + %s(%s[(uint64_t)(_mr0 + _ri) * (uint64_t)_mk + (uint64_t)_kk]) * %s(%s[(uint64_t)_kk * _mn + (uint64_t)(_mc0 + _cj)]);\n"
+                "%*s            }\n"
+                "%*s            %s[(uint64_t)(_mr0 + _ri) * _mn + (uint64_t)(_mc0 + _cj)] = _acc;\n"
+                "%*s        }\n"
+                "%*s    }\n"
+                "%*s}\n",
+                ind, "", ind, "", ind, "", ind, "", ind, "",
+                dec, ta ? ta->name : "A", dec, tb ? tb->name : "B",
+                ind, "", ind, "", tc ? tc->name : "C", ind, "", ind, "", ind, "");
         } else if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET) && st->expr && st->expr->kind == ZEX_CALL &&
                    (strcmp(st->expr->name, "block_sum") == 0 || strcmp(st->expr->name, "block_max") == 0)) {
             bool is_max = (strcmp(st->expr->name, "block_max") == 0);
@@ -540,7 +589,17 @@ static void emit_c11_kernel_helpers(FILE *out) {
         "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_subs(zero_nc_f32x4 a, float s) { zero_nc_f32x4 r = {a.x-s,a.y-s,a.z-s,a.w-s}; return r; }\n"
         "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_muls(zero_nc_f32x4 a, float s) { zero_nc_f32x4 r = {a.x*s,a.y*s,a.z*s,a.w*s}; return r; }\n"
         "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_divs(zero_nc_f32x4 a, float s) { zero_nc_f32x4 r = {a.x/s,a.y/s,a.z/s,a.w/s}; return r; }\n"
-        "static ZERO_NC_UNUSED inline float zero_nc_dot4(zero_nc_f32x4 a, zero_nc_f32x4 b) { return (a.x*b.x + a.y*b.y) + (a.z*b.z + a.w*b.w); }\n\n",
+        "static ZERO_NC_UNUSED inline float zero_nc_dot4(zero_nc_f32x4 a, zero_nc_f32x4 b) { return (a.x*b.x + a.y*b.y) + (a.z*b.z + a.w*b.w); }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_neg(zero_nc_f32x4 a) { zero_nc_f32x4 r = {-a.x,-a.y,-a.z,-a.w}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_ssub(float s, zero_nc_f32x4 a) { zero_nc_f32x4 r = {s-a.x,s-a.y,s-a.z,s-a.w}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_sdiv(float s, zero_nc_f32x4 a) { zero_nc_f32x4 r = {s/a.x,s/a.y,s/a.z,s/a.w}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_exp(zero_nc_f32x4 a) { zero_nc_f32x4 r = {expf(a.x),expf(a.y),expf(a.z),expf(a.w)}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_max(zero_nc_f32x4 a, zero_nc_f32x4 b) { zero_nc_f32x4 r = {fmaxf(a.x,b.x),fmaxf(a.y,b.y),fmaxf(a.z,b.z),fmaxf(a.w,b.w)}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_maxs(zero_nc_f32x4 a, float s) { zero_nc_f32x4 r = {fmaxf(a.x,s),fmaxf(a.y,s),fmaxf(a.z,s),fmaxf(a.w,s)}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_min(zero_nc_f32x4 a, zero_nc_f32x4 b) { zero_nc_f32x4 r = {fminf(a.x,b.x),fminf(a.y,b.y),fminf(a.z,b.z),fminf(a.w,b.w)}; return r; }\n"
+        "static ZERO_NC_UNUSED inline zero_nc_f32x4 zero_nc_v4_mins(zero_nc_f32x4 a, float s) { zero_nc_f32x4 r = {fminf(a.x,s),fminf(a.y,s),fminf(a.z,s),fminf(a.w,s)}; return r; }\n"
+        "static ZERO_NC_UNUSED inline float zero_nc_v4_max_elem(zero_nc_f32x4 a) { return fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)); }\n"
+        "static ZERO_NC_UNUSED inline float zero_nc_v4_sum_elem(zero_nc_f32x4 a) { return (a.x + a.y) + (a.z + a.w); }\n\n",
         out
     );
 }
@@ -1331,6 +1390,9 @@ static void gpu_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_target
         if (strcmp(e->name, "f32") == 0 && e->n_args == 1) {
             fputs("((float)(", out); gpu_emit_expr(kc, e->args[0], t, out); fputs("))", out); return;
         }
+        if (strcmp(e->name, "exp") == 0 && e->n_args == 1 && kc_infer_ty(kc, e->args[0]) == ZTY_VEC4_F32) {
+            fputs("zero_v4_exp(", out); gpu_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
+        }
         const char *mfn = NULL;
         if (strcmp(e->name, "sqrt") == 0) mfn = "sqrtf";
         else if (strcmp(e->name, "exp") == 0) mfn = "expf";
@@ -1342,12 +1404,22 @@ static void gpu_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_target
             fprintf(out, "%s(", mfn); gpu_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
         }
         if ((strcmp(e->name, "max") == 0 || strcmp(e->name, "min") == 0) && e->n_args == 2) {
-            fprintf(out, "%s(", strcmp(e->name, "max") == 0 ? "fmaxf" : "fminf");
+            bool is_mx = (strcmp(e->name, "max") == 0);
+            if (kc_infer_ty(kc, e->args[0]) == ZTY_VEC4_F32) {
+                bool r_v4 = (kc_infer_ty(kc, e->args[1]) == ZTY_VEC4_F32);
+                fprintf(out, "%s(", is_mx ? (r_v4 ? "zero_v4_max" : "zero_v4_maxs") : (r_v4 ? "zero_v4_min" : "zero_v4_mins"));
+            } else {
+                fprintf(out, "%s(", is_mx ? "fmaxf" : "fminf");
+            }
             gpu_emit_expr(kc, e->args[0], t, out); fputs(", ", out);
             gpu_emit_expr(kc, e->args[1], t, out); fputc(')', out); return;
         }
         if (strcmp(e->name, "dot4") == 0 && e->n_args == 2) {
             fputs("zero_dot4(", out); gpu_emit_expr(kc, e->args[0], t, out); fputs(", ", out); gpu_emit_expr(kc, e->args[1], t, out); fputc(')', out); return;
+        }
+        if ((strcmp(e->name, "v4_max") == 0 || strcmp(e->name, "v4_sum") == 0) && e->n_args == 1) {
+            fprintf(out, "%s(", strcmp(e->name, "v4_max") == 0 ? "zero_v4_max_elem" : "zero_v4_sum_elem");
+            gpu_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
         }
         if ((strcmp(e->name, "block_sum") == 0 || strcmp(e->name, "block_max") == 0) && e->n_args == 1) {
             int64_t bt = kc->k->block[0] * (kc->k->n_block > 1 ? kc->k->block[1] : 1);
@@ -1386,6 +1458,9 @@ static void gpu_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_target
         }
     }
     if (e->kind == ZEX_UNARY) {
+        if (strcmp(e->op, "-") == 0 && kc_infer_ty(kc, e->lhs) == ZTY_VEC4_F32) {
+            fputs("zero_v4_neg(", out); gpu_emit_expr(kc, e->lhs, t, out); fputc(')', out); return;
+        }
         fprintf(out, "(%s(", strcmp(e->op, "not") == 0 ? "!" : "-");
         gpu_emit_expr(kc, e->lhs, t, out);
         fputs("))", out);
@@ -1409,12 +1484,16 @@ static void gpu_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_target
                 else if (strcmp(e->op, "-") == 0) vfn = "zero_v4_sub";
                 else if (strcmp(e->op, "*") == 0) vfn = "zero_v4_mul";
                 else vfn = "zero_v4_div";
-            } else {
-                swap = (lt != ZTY_VEC4_F32);
+            } else if (lt == ZTY_VEC4_F32) {
                 if (strcmp(e->op, "+") == 0) vfn = "zero_v4_adds";
                 else if (strcmp(e->op, "-") == 0) vfn = "zero_v4_subs";
                 else if (strcmp(e->op, "*") == 0) vfn = "zero_v4_muls";
                 else vfn = "zero_v4_divs";
+            } else {
+                if (strcmp(e->op, "+") == 0) { vfn = "zero_v4_adds"; swap = true; }
+                else if (strcmp(e->op, "*") == 0) { vfn = "zero_v4_muls"; swap = true; }
+                else if (strcmp(e->op, "-") == 0) { vfn = "zero_v4_ssub"; }
+                else { vfn = "zero_v4_sdiv"; }
             }
             fprintf(out, "%s(", vfn);
             gpu_emit_expr(kc, swap ? e->rhs : e->lhs, t, out);
@@ -1468,6 +1547,18 @@ static void gpu_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const zc
         } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL) {
             if (strcmp(st->expr->name, "sync_threads") == 0) {
                 fprintf(out, "%*s__syncthreads();\n", ind, "");
+            } else if (strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+                const zc_expr_t *ce = st->expr;
+                const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
+                const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
+                const char *fn_m = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile16_bf16" : "zero_mma_tile16_fp16";
+                fprintf(out, "%*s%s(%s, %s, %s, ", ind, "", fn_m, ce->args[0]->name, ce->args[1]->name, ce->args[2]->name);
+                gpu_emit_expr(kc, ce->args[3], t, out); fputs(", ", out);
+                gpu_emit_expr(kc, ce->args[4], t, out); fputs(", ", out);
+                gpu_emit_expr(kc, ce->args[5], t, out); fputs(", ", out);
+                if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64 "ULL", tc->dims[1].const_val);
+                else fprintf(out, "(uint64_t)(%s)", tc ? tc->dims[1].name : "0");
+                fputs(");\n", out);
             } else if (strcmp(st->expr->name, "store4") == 0 && st->expr->n_args >= 3) {
                 const zc_param_t *tp = k_find_param(kc->k, st->expr->args[0]->name);
                 const char *sfn = (tp->ty == ZTY_TENSOR_BF16) ? "zero_store4_bf16" :
@@ -1545,8 +1636,9 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
 
     fprintf(out, "/* Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python) */\n");
     fprintf(out, "/* Kernel: %s | Target: %s (%s) | Subgroup: %d */\n\n", k->name, t->id, t->arch, w);
-    fprintf(out, "%s\n#include <math.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n",
-            is_cuda ? "#include <cuda_runtime.h>" : "#include <hip/hip_runtime.h>");
+    fprintf(out, "%s\n%s#include <math.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n",
+            is_cuda ? "#include <cuda_runtime.h>" : "#include <hip/hip_runtime.h>",
+            (is_cuda && k->uses_tile_mma) ? "#include <mma.h>\n#include <cuda_bf16.h>\n#include <cuda_fp16.h>\n" : "");
     fputs(
         "struct alignas(16) zero_f32x4 { float x; float y; float z; float w; };\n\n"
         "[[maybe_unused]] static inline bool zero_ptrs_overlap(const void* a, uint64_t a_bytes, const void* b, uint64_t b_bytes) {\n"
@@ -1557,8 +1649,8 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
         "    if (pa < pb) return static_cast<uint64_t>(pb - pa) < a_bytes;\n"
         "    return static_cast<uint64_t>(pa - pb) < b_bytes;\n"
         "}\n\n"
-        "__device__ __forceinline__ zero_f32x4 zero_load4(const float* p) { zero_f32x4 v; memcpy(&v, p, sizeof(v)); return v; }\n"
-        "__device__ __forceinline__ void zero_store4(float* p, zero_f32x4 v) { memcpy(p, &v, sizeof(v)); }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_load4(const float* p) { const float4 v = *reinterpret_cast<const float4*>(p); return {v.x, v.y, v.z, v.w}; }\n"
+        "__device__ __forceinline__ void zero_store4(float* p, zero_f32x4 v) { *reinterpret_cast<float4*>(p) = make_float4(v.x, v.y, v.z, v.w); }\n"
         "__device__ __forceinline__ zero_f32x4 zero_v4_add(zero_f32x4 a, zero_f32x4 b) { return {a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w}; }\n"
         "__device__ __forceinline__ zero_f32x4 zero_v4_sub(zero_f32x4 a, zero_f32x4 b) { return {a.x-b.x, a.y-b.y, a.z-b.z, a.w-b.w}; }\n"
         "__device__ __forceinline__ zero_f32x4 zero_v4_mul(zero_f32x4 a, zero_f32x4 b) { return {a.x*b.x, a.y*b.y, a.z*b.z, a.w*b.w}; }\n"
@@ -1567,6 +1659,16 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
         "__device__ __forceinline__ zero_f32x4 zero_v4_subs(zero_f32x4 a, float s) { return {a.x-s, a.y-s, a.z-s, a.w-s}; }\n"
         "__device__ __forceinline__ zero_f32x4 zero_v4_muls(zero_f32x4 a, float s) { return {a.x*s, a.y*s, a.z*s, a.w*s}; }\n"
         "__device__ __forceinline__ zero_f32x4 zero_v4_divs(zero_f32x4 a, float s) { return {a.x/s, a.y/s, a.z/s, a.w/s}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_neg(zero_f32x4 a) { return {-a.x, -a.y, -a.z, -a.w}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_ssub(float s, zero_f32x4 a) { return {s-a.x, s-a.y, s-a.z, s-a.w}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_sdiv(float s, zero_f32x4 a) { return {s/a.x, s/a.y, s/a.z, s/a.w}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_exp(zero_f32x4 a) { return {expf(a.x), expf(a.y), expf(a.z), expf(a.w)}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_max(zero_f32x4 a, zero_f32x4 b) { return {fmaxf(a.x,b.x), fmaxf(a.y,b.y), fmaxf(a.z,b.z), fmaxf(a.w,b.w)}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_maxs(zero_f32x4 a, float s) { return {fmaxf(a.x,s), fmaxf(a.y,s), fmaxf(a.z,s), fmaxf(a.w,s)}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_min(zero_f32x4 a, zero_f32x4 b) { return {fminf(a.x,b.x), fminf(a.y,b.y), fminf(a.z,b.z), fminf(a.w,b.w)}; }\n"
+        "__device__ __forceinline__ zero_f32x4 zero_v4_mins(zero_f32x4 a, float s) { return {fminf(a.x,s), fminf(a.y,s), fminf(a.z,s), fminf(a.w,s)}; }\n"
+        "__device__ __forceinline__ float zero_v4_max_elem(zero_f32x4 a) { return fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)); }\n"
+        "__device__ __forceinline__ float zero_v4_sum_elem(zero_f32x4 a) { return (a.x + a.y) + (a.z + a.w); }\n"
         "__device__ __forceinline__ float zero_dot4(zero_f32x4 a, zero_f32x4 b) { return ((a.x*b.x + a.y*b.y) + (a.z*b.z + a.w*b.w)); }\n\n",
         out
     );
@@ -1594,12 +1696,102 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
             "    if (e <= 0) { if (e < -10) return static_cast<uint16_t>(sign); mant = (mant | 0x00800000u) >> (14 - e); return static_cast<uint16_t>(sign | ((mant + 1u) >> 1)); }\n"
             "    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | ((mant + 0x1000u) >> 13));\n"
             "}\n"
-            "__device__ __forceinline__ zero_f32x4 zero_load4_bf16(const uint16_t* p) { uint16_t r[4]; memcpy(r, p, sizeof(r)); return {zero_bf16_to_f32(r[0]), zero_bf16_to_f32(r[1]), zero_bf16_to_f32(r[2]), zero_bf16_to_f32(r[3])}; }\n"
-            "__device__ __forceinline__ void zero_store4_bf16(uint16_t* p, zero_f32x4 v) { uint16_t r[4] = {zero_f32_to_bf16(v.x), zero_f32_to_bf16(v.y), zero_f32_to_bf16(v.z), zero_f32_to_bf16(v.w)}; memcpy(p, r, sizeof(r)); }\n"
-            "__device__ __forceinline__ zero_f32x4 zero_load4_fp16(const uint16_t* p) { uint16_t r[4]; memcpy(r, p, sizeof(r)); return {zero_fp16_to_f32(r[0]), zero_fp16_to_f32(r[1]), zero_fp16_to_f32(r[2]), zero_fp16_to_f32(r[3])}; }\n"
-            "__device__ __forceinline__ void zero_store4_fp16(uint16_t* p, zero_f32x4 v) { uint16_t r[4] = {zero_f32_to_fp16(v.x), zero_f32_to_fp16(v.y), zero_f32_to_fp16(v.z), zero_f32_to_fp16(v.w)}; memcpy(p, r, sizeof(r)); }\n\n",
+            "__device__ __forceinline__ zero_f32x4 zero_load4_bf16(const uint16_t* p) { const uint64_t pk = *reinterpret_cast<const uint64_t*>(p); return {zero_bf16_to_f32((uint16_t)(pk&0xffffULL)), zero_bf16_to_f32((uint16_t)((pk>>16)&0xffffULL)), zero_bf16_to_f32((uint16_t)((pk>>32)&0xffffULL)), zero_bf16_to_f32((uint16_t)((pk>>48)&0xffffULL))}; }\n"
+            "__device__ __forceinline__ void zero_store4_bf16(uint16_t* p, zero_f32x4 v) { *reinterpret_cast<uint64_t*>(p) = (uint64_t)zero_f32_to_bf16(v.x) | ((uint64_t)zero_f32_to_bf16(v.y)<<16) | ((uint64_t)zero_f32_to_bf16(v.z)<<32) | ((uint64_t)zero_f32_to_bf16(v.w)<<48); }\n"
+            "__device__ __forceinline__ zero_f32x4 zero_load4_fp16(const uint16_t* p) { const uint64_t pk = *reinterpret_cast<const uint64_t*>(p); return {zero_fp16_to_f32((uint16_t)(pk&0xffffULL)), zero_fp16_to_f32((uint16_t)((pk>>16)&0xffffULL)), zero_fp16_to_f32((uint16_t)((pk>>32)&0xffffULL)), zero_fp16_to_f32((uint16_t)((pk>>48)&0xffffULL))}; }\n"
+            "__device__ __forceinline__ void zero_store4_fp16(uint16_t* p, zero_f32x4 v) { *reinterpret_cast<uint64_t*>(p) = (uint64_t)zero_f32_to_fp16(v.x) | ((uint64_t)zero_f32_to_fp16(v.y)<<16) | ((uint64_t)zero_f32_to_fp16(v.z)<<32) | ((uint64_t)zero_f32_to_fp16(v.w)<<48); }\n\n",
             out
         );
+    }
+    if (k->uses_tile_mma) {
+        if (is_cuda) {
+            fputs(
+                "__device__ __forceinline__ void zero_mma_tile16_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n"
+                "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n"
+                "    if (lt < 32) {\n"
+                "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> af;\n"
+                "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> bf;\n"
+                "        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> cf;\n"
+                "        nvcuda::wmma::fill_fragment(cf, 0.0f);\n"
+                "        const __nv_bfloat16* Ap = reinterpret_cast<const __nv_bfloat16*>(A);\n"
+                "        const __nv_bfloat16* Bp = reinterpret_cast<const __nv_bfloat16*>(B);\n"
+                "        for (int64_t kk = 0; kk < K; kk += 16) {\n"
+                "            nvcuda::wmma::load_matrix_sync(af, Ap + static_cast<uint64_t>(row0) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk), static_cast<unsigned>(K));\n"
+                "            nvcuda::wmma::load_matrix_sync(bf, Bp + static_cast<uint64_t>(kk) * N + static_cast<uint64_t>(col0), static_cast<unsigned>(N));\n"
+                "            nvcuda::wmma::mma_sync(cf, af, bf, cf);\n"
+                "        }\n"
+                "        nvcuda::wmma::store_matrix_sync(C + static_cast<uint64_t>(row0) * N + static_cast<uint64_t>(col0), cf, static_cast<unsigned>(N), nvcuda::wmma::mem_row_major);\n"
+                "    }\n"
+                "    __syncthreads();\n"
+                "}\n"
+                "__device__ __forceinline__ void zero_mma_tile16_fp16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n"
+                "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n"
+                "    if (lt < 32) {\n"
+                "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> af;\n"
+                "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> bf;\n"
+                "        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> cf;\n"
+                "        nvcuda::wmma::fill_fragment(cf, 0.0f);\n"
+                "        const __half* Ap = reinterpret_cast<const __half*>(A);\n"
+                "        const __half* Bp = reinterpret_cast<const __half*>(B);\n"
+                "        for (int64_t kk = 0; kk < K; kk += 16) {\n"
+                "            nvcuda::wmma::load_matrix_sync(af, Ap + static_cast<uint64_t>(row0) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk), static_cast<unsigned>(K));\n"
+                "            nvcuda::wmma::load_matrix_sync(bf, Bp + static_cast<uint64_t>(kk) * N + static_cast<uint64_t>(col0), static_cast<unsigned>(N));\n"
+                "            nvcuda::wmma::mma_sync(cf, af, bf, cf);\n"
+                "        }\n"
+                "        nvcuda::wmma::store_matrix_sync(C + static_cast<uint64_t>(row0) * N + static_cast<uint64_t>(col0), cf, static_cast<unsigned>(N), nvcuda::wmma::mem_row_major);\n"
+                "    }\n"
+                "    __syncthreads();\n"
+                "}\n\n",
+                out
+            );
+        } else {
+            fputs(
+                "typedef short zero_mfma_v4s __attribute__((ext_vector_type(4)));\n"
+                "typedef _Float16 zero_mfma_v4h __attribute__((ext_vector_type(4)));\n"
+                "typedef float zero_mfma_v4f __attribute__((ext_vector_type(4)));\n"
+                "__device__ __forceinline__ void zero_mma_tile16_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n"
+                "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n"
+                "    if (lt < 64) {\n"
+                "        const int i16 = lt & 15, g4 = (lt >> 4) * 4;\n"
+                "        zero_mfma_v4f acc = {0.0f, 0.0f, 0.0f, 0.0f};\n"
+                "        for (int64_t kk = 0; kk < K; kk += 16) {\n"
+                "            zero_mfma_v4s av, bv;\n"
+                "            #pragma unroll\n"
+                "            for (int e = 0; e < 4; ++e) {\n"
+                "                av[e] = static_cast<short>(A[static_cast<uint64_t>(row0 + i16) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk + g4 + e)]);\n"
+                "                bv[e] = static_cast<short>(B[static_cast<uint64_t>(kk + g4 + e) * N + static_cast<uint64_t>(col0 + i16)]);\n"
+                "            }\n"
+                "            acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(bv, av, acc, 0, 0, 0);\n"
+                "        }\n"
+                "        #pragma unroll\n"
+                "        for (int e = 0; e < 4; ++e) C[static_cast<uint64_t>(row0 + g4 + e) * N + static_cast<uint64_t>(col0 + i16)] = acc[e];\n"
+                "    }\n"
+                "    __syncthreads();\n"
+                "}\n"
+                "__device__ __forceinline__ void zero_mma_tile16_fp16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n"
+                "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n"
+                "    if (lt < 64) {\n"
+                "        const int i16 = lt & 15, g4 = (lt >> 4) * 4;\n"
+                "        zero_mfma_v4f acc = {0.0f, 0.0f, 0.0f, 0.0f};\n"
+                "        for (int64_t kk = 0; kk < K; kk += 16) {\n"
+                "            zero_mfma_v4h av, bv;\n"
+                "            #pragma unroll\n"
+                "            for (int e = 0; e < 4; ++e) {\n"
+                "                uint16_t ar = A[static_cast<uint64_t>(row0 + i16) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk + g4 + e)];\n"
+                "                uint16_t br = B[static_cast<uint64_t>(kk + g4 + e) * N + static_cast<uint64_t>(col0 + i16)];\n"
+                "                _Float16 af, bf; memcpy(&af, &ar, sizeof(_Float16)); memcpy(&bf, &br, sizeof(_Float16));\n"
+                "                av[e] = af; bv[e] = bf;\n"
+                "            }\n"
+                "            acc = __builtin_amdgcn_mfma_f32_16x16x16f16(bv, av, acc, 0, 0, 0);\n"
+                "        }\n"
+                "        #pragma unroll\n"
+                "        for (int e = 0; e < 4; ++e) C[static_cast<uint64_t>(row0 + g4 + e) * N + static_cast<uint64_t>(col0 + i16)] = acc[e];\n"
+                "    }\n"
+                "    __syncthreads();\n"
+                "}\n\n",
+                out
+            );
+        }
     }
     if (k->uses_block_sum) {
         if (is_cuda) {
@@ -1788,11 +1980,25 @@ static void msl_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_target
             fprintf(out, "%s(", mfn); msl_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
         }
         if ((strcmp(e->name, "max") == 0 || strcmp(e->name, "min") == 0) && e->n_args == 2) {
+            bool lv = (k_infer_type(kc, e->args[0]) == ZTY_VEC4_F32);
+            bool rv = (k_infer_type(kc, e->args[1]) == ZTY_VEC4_F32);
             fprintf(out, "%s(", strcmp(e->name, "max") == 0 ? "metal::fmax" : "metal::fmin");
-            msl_emit_expr(kc, e->args[0], t, out); fputs(", ", out); msl_emit_expr(kc, e->args[1], t, out); fputc(')', out); return;
+            if (!lv && rv) fputs("float4(", out);
+            msl_emit_expr(kc, e->args[0], t, out);
+            if (!lv && rv) fputc(')', out);
+            fputs(", ", out);
+            if (lv && !rv) fputs("float4(", out);
+            msl_emit_expr(kc, e->args[1], t, out);
+            if (lv && !rv) fputc(')', out);
+            fputc(')', out);
+            return;
         }
         if (strcmp(e->name, "dot4") == 0 && e->n_args == 2) {
             fputs("metal::dot(", out); msl_emit_expr(kc, e->args[0], t, out); fputs(", ", out); msl_emit_expr(kc, e->args[1], t, out); fputc(')', out); return;
+        }
+        if ((strcmp(e->name, "v4_max") == 0 || strcmp(e->name, "v4_sum") == 0) && e->n_args == 1) {
+            fprintf(out, "%s(", strcmp(e->name, "v4_max") == 0 ? "zero_v4_max_elem" : "zero_v4_sum_elem");
+            msl_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
         }
         if ((strcmp(e->name, "block_sum") == 0 || strcmp(e->name, "block_max") == 0) && e->n_args == 1) {
             int64_t bt = kc->k->block[0] * (kc->k->n_block > 1 ? kc->k->block[1] : 1);
@@ -1887,6 +2093,18 @@ static void msl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const zc
         } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL) {
             if (strcmp(st->expr->name, "sync_threads") == 0) {
                 fprintf(out, "%*sthreadgroup_barrier(mem_flags::mem_threadgroup);\n", ind, "");
+            } else if (strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+                const zc_expr_t *ce = st->expr;
+                const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
+                const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
+                const char *fn_m = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile16_bf16" : "zero_mma_tile16_fp16";
+                fprintf(out, "%*s%s(%s, %s, %s, ", ind, "", fn_m, ce->args[0]->name, ce->args[1]->name, ce->args[2]->name);
+                msl_emit_expr(kc, ce->args[3], t, out); fputs(", ", out);
+                msl_emit_expr(kc, ce->args[4], t, out); fputs(", ", out);
+                msl_emit_expr(kc, ce->args[5], t, out); fputs(", ", out);
+                if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64 "ULL", tc->dims[1].const_val);
+                else fprintf(out, "(uint64_t)(_params.%s)", tc ? tc->dims[1].name : "0");
+                fputs(", _lt, _zero_mma_a, _zero_mma_b, _zero_mma_c);\n", out);
             } else if (strcmp(st->expr->name, "store4") == 0 && st->expr->n_args >= 3) {
                 const zc_param_t *tp = k_find_param(kc->k, st->expr->args[0]->name);
                 if (tp->ty == ZTY_TENSOR_BF16 || tp->ty == ZTY_TENSOR_FP16) {
@@ -1939,7 +2157,10 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
     for (int i = 0; i < k->n_params; ++i) if (k->params[i].access == ZACC_NONE) has_scalars = true;
 
     fprintf(out, "// Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python)\n");
-    fprintf(out, "// Kernel: %s | Target: %s (Apple Silicon Metal 3.1)\n\n#include <metal_stdlib>\nusing namespace metal;\n\n", k->name, t->id);
+    fprintf(out, "// Kernel: %s | Target: %s (Apple Silicon Metal 3.1)\n\n#include <metal_stdlib>\n%susing namespace metal;\n\n",
+            k->name, t->id, k->uses_tile_mma ? "#include <metal_simdgroup_matrix>\n" : "");
+    fputs("inline float zero_v4_max_elem(float4 v) { return metal::fmax(metal::fmax(v.x, v.y), metal::fmax(v.z, v.w)); }\n"
+          "inline float zero_v4_sum_elem(float4 v) { return (v.x + v.y) + (v.z + v.w); }\n\n", out);
     if (has_scalars) {
         fprintf(out, "struct ZeroParams_%s {\n", k->name);
         for (int i = 0; i < k->n_params; ++i) {
@@ -1948,7 +2169,7 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
         fputs("};\n\n", out);
     }
     if (k->uses_vec4) {
-        fputs("inline float4 zero_load4_f32(device const float* p, uint64_t off) { return float4(p[off], p[off+1ULL], p[off+2ULL], p[off+3ULL]); }\n", out);
+        fputs("inline float4 zero_load4_f32(device const float* p, uint64_t off) { return *reinterpret_cast<device const float4*>(p + off); }\n", out);
     }
     if (k->uses_bf16 || k->uses_fp16) {
         fputs(
@@ -1964,6 +2185,53 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
             "inline void zero_store4_bf16(device uint16_t* p, uint64_t off, float4 v) { p[off]=zero_f32_to_bf16(v.x); p[off+1ULL]=zero_f32_to_bf16(v.y); p[off+2ULL]=zero_f32_to_bf16(v.z); p[off+3ULL]=zero_f32_to_bf16(v.w); }\n"
             "inline float4 zero_load4_fp16(device const uint16_t* p, uint64_t off) { return float4(zero_fp16_to_f32(p[off]), zero_fp16_to_f32(p[off+1ULL]), zero_fp16_to_f32(p[off+2ULL]), zero_fp16_to_f32(p[off+3ULL])); }\n"
             "inline void zero_store4_fp16(device uint16_t* p, uint64_t off, float4 v) { p[off]=zero_f32_to_fp16(v.x); p[off+1ULL]=zero_f32_to_fp16(v.y); p[off+2ULL]=zero_f32_to_fp16(v.z); p[off+3ULL]=zero_f32_to_fp16(v.w); }\n\n",
+            out
+        );
+    }
+    if (k->uses_tile_mma) {
+        fputs(
+            "inline void zero_mma_tile16_bf16(device float* C, device const uint16_t* A, device const uint16_t* B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt, threadgroup float* sa, threadgroup float* sb, threadgroup float* sc) {\n"
+            "    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n"
+            "    for (int64_t kk = 0; kk < K; kk += 16) {\n"
+            "        for (uint idx = lt; idx < 256u; idx += 64u) { uint r = idx >> 4, c = idx & 15u; sa[idx] = zero_bf16_to_f32(A[(uint64_t)(row0+r)*(uint64_t)K+(uint64_t)(kk+c)]); sb[idx] = zero_bf16_to_f32(B[(uint64_t)(kk+r)*N+(uint64_t)(col0+c)]); }\n"
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "        if (lt < 32u) {\n"
+            "            simdgroup_float8x8 a00,a01,a10,a11,b00,b01,b10,b11;\n"
+            "            simdgroup_load(a00,sa,16,ulong2(0,0)); simdgroup_load(a01,sa,16,ulong2(8,0)); simdgroup_load(a10,sa,16,ulong2(0,8)); simdgroup_load(a11,sa,16,ulong2(8,8));\n"
+            "            simdgroup_load(b00,sb,16,ulong2(0,0)); simdgroup_load(b01,sb,16,ulong2(8,0)); simdgroup_load(b10,sb,16,ulong2(0,8)); simdgroup_load(b11,sb,16,ulong2(8,8));\n"
+            "            simdgroup_multiply_accumulate(c00,a00,b00,c00); simdgroup_multiply_accumulate(c00,a01,b10,c00);\n"
+            "            simdgroup_multiply_accumulate(c01,a00,b01,c01); simdgroup_multiply_accumulate(c01,a01,b11,c01);\n"
+            "            simdgroup_multiply_accumulate(c10,a10,b00,c10); simdgroup_multiply_accumulate(c10,a11,b10,c10);\n"
+            "            simdgroup_multiply_accumulate(c11,a10,b01,c11); simdgroup_multiply_accumulate(c11,a11,b11,c11);\n"
+            "        }\n"
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    }\n"
+            "    if (lt < 32u) { simdgroup_store(c00,sc,16,ulong2(0,0)); simdgroup_store(c01,sc,16,ulong2(8,0)); simdgroup_store(c10,sc,16,ulong2(0,8)); simdgroup_store(c11,sc,16,ulong2(8,8)); }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    for (uint idx = lt; idx < 256u; idx += 64u) { uint r = idx >> 4, c = idx & 15u; C[(uint64_t)(row0+r)*N+(uint64_t)(col0+c)] = sc[idx]; }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "}\n"
+            "inline void zero_mma_tile16_fp16(device float* C, device const uint16_t* A, device const uint16_t* B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt, threadgroup float* sa, threadgroup float* sb, threadgroup float* sc) {\n"
+            "    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n"
+            "    for (int64_t kk = 0; kk < K; kk += 16) {\n"
+            "        for (uint idx = lt; idx < 256u; idx += 64u) { uint r = idx >> 4, c = idx & 15u; sa[idx] = zero_fp16_to_f32(A[(uint64_t)(row0+r)*(uint64_t)K+(uint64_t)(kk+c)]); sb[idx] = zero_fp16_to_f32(B[(uint64_t)(kk+r)*N+(uint64_t)(col0+c)]); }\n"
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "        if (lt < 32u) {\n"
+            "            simdgroup_float8x8 a00,a01,a10,a11,b00,b01,b10,b11;\n"
+            "            simdgroup_load(a00,sa,16,ulong2(0,0)); simdgroup_load(a01,sa,16,ulong2(8,0)); simdgroup_load(a10,sa,16,ulong2(0,8)); simdgroup_load(a11,sa,16,ulong2(8,8));\n"
+            "            simdgroup_load(b00,sb,16,ulong2(0,0)); simdgroup_load(b01,sb,16,ulong2(8,0)); simdgroup_load(b10,sb,16,ulong2(0,8)); simdgroup_load(b11,sb,16,ulong2(8,8));\n"
+            "            simdgroup_multiply_accumulate(c00,a00,b00,c00); simdgroup_multiply_accumulate(c00,a01,b10,c00);\n"
+            "            simdgroup_multiply_accumulate(c01,a00,b01,c01); simdgroup_multiply_accumulate(c01,a01,b11,c01);\n"
+            "            simdgroup_multiply_accumulate(c10,a10,b00,c10); simdgroup_multiply_accumulate(c10,a11,b10,c10);\n"
+            "            simdgroup_multiply_accumulate(c11,a10,b01,c11); simdgroup_multiply_accumulate(c11,a11,b11,c11);\n"
+            "        }\n"
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    }\n"
+            "    if (lt < 32u) { simdgroup_store(c00,sc,16,ulong2(0,0)); simdgroup_store(c01,sc,16,ulong2(8,0)); simdgroup_store(c10,sc,16,ulong2(0,8)); simdgroup_store(c11,sc,16,ulong2(8,8)); }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    for (uint idx = lt; idx < 256u; idx += 64u) { uint r = idx >> 4, c = idx & 15u; C[(uint64_t)(row0+r)*N+(uint64_t)(col0+c)] = sc[idx]; }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "}\n\n",
             out
         );
     }
@@ -2009,6 +2277,9 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
     }
     if (k->uses_block_sum || k->uses_block_max) {
         fprintf(out, "    threadgroup float _zero_reduce_scratch[%" PRId64 "];\n", bt / 32);
+    }
+    if (k->uses_tile_mma) {
+        fputs("    threadgroup float _zero_mma_a[256];\n    threadgroup float _zero_mma_b[256];\n    threadgroup float _zero_mma_c[256];\n", out);
     }
     zc_kc_t kc;
     memset(&kc, 0, sizeof(kc));
@@ -2096,6 +2367,10 @@ static void glsl_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_targe
         }
         if (strcmp(e->name, "dot4") == 0 && e->n_args == 2) {
             fputs("dot(", out); glsl_emit_expr(kc, e->args[0], t, out); fputs(", ", out); glsl_emit_expr(kc, e->args[1], t, out); fputc(')', out); return;
+        }
+        if ((strcmp(e->name, "v4_max") == 0 || strcmp(e->name, "v4_sum") == 0) && e->n_args == 1) {
+            fprintf(out, "%s(", strcmp(e->name, "v4_max") == 0 ? "zero_v4_max_elem" : "zero_v4_sum_elem");
+            glsl_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
         }
         if ((strcmp(e->name, "block_sum") == 0 || strcmp(e->name, "block_max") == 0) && e->n_args == 1) {
             fprintf(out, "zero_%s(", e->name); glsl_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
@@ -2205,6 +2480,34 @@ static void glsl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const z
         } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL) {
             if (strcmp(st->expr->name, "sync_threads") == 0) {
                 fprintf(out, "%*sbarrier();\n", ind, "");
+            } else if (strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+                const zc_expr_t *ce = st->expr;
+                const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
+                const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
+                const char *lfn = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_bf16_load" : "zero_fp16_load";
+                int64_t btt = kc->k->block[0] * (kc->k->n_block > 1 ? kc->k->block[1] : 1);
+                int tid = ++kc->tmp_id;
+                fprintf(out, "%*s{\n%*s    int _mr0_%d = ", ind, "", ind, "", tid); glsl_emit_expr(kc, ce->args[3], t, out);
+                fprintf(out, ";\n%*s    int _mc0_%d = ", ind, "", tid); glsl_emit_expr(kc, ce->args[4], t, out);
+                fprintf(out, ";\n%*s    int _mk_%d = ", ind, "", tid); glsl_emit_expr(kc, ce->args[5], t, out);
+                fprintf(out, ";\n%*s    int _mn_%d = ", ind, "", tid);
+                if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64, tc->dims[1].const_val);
+                else fprintf(out, "pc.%s", tc ? tc->dims[1].name : "0");
+                fprintf(out, ";\n"
+                    "%*s    for (uint _idx = gl_LocalInvocationIndex; _idx < 256u; _idx += %" PRId64 "u) {\n"
+                    "%*s        int _ri = int(_idx >> 4u), _cj = int(_idx & 15u);\n"
+                    "%*s        float _acc = 0.0;\n"
+                    "%*s        for (int _kk = 0; _kk < _mk_%d; ++_kk) {\n"
+                    "%*s            int _ao = (_mr0_%d + _ri) * _mk_%d + _kk, _bo = _kk * _mn_%d + (_mc0_%d + _cj);\n"
+                    "%*s            _acc += %s(%s_data[_ao >> 1], _ao & 1) * %s(%s_data[_bo >> 1], _bo & 1);\n"
+                    "%*s        }\n"
+                    "%*s        %s_data[(_mr0_%d + _ri) * _mn_%d + (_mc0_%d + _cj)] = _acc;\n"
+                    "%*s    }\n%*s    barrier();\n%*s}\n",
+                    ind, "", btt, ind, "", ind, "", ind, "", tid,
+                    ind, "", tid, tid, tid, tid,
+                    ind, "", lfn, ce->args[1]->name, lfn, ce->args[2]->name,
+                    ind, "", ind, "", ce->args[0]->name, tid, tid, tid,
+                    ind, "", ind, "", ind, "");
             } else if (strcmp(st->expr->name, "store4") == 0 && st->expr->n_args >= 3) {
                 const zc_param_t *tp = k_find_param(kc->k, st->expr->args[0]->name);
                 int tid = ++kc->tmp_id;
@@ -2250,13 +2553,15 @@ static void glsl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const z
 bool zc_emit_kernel_vulkan(const zc_module_t *mod, const zc_kernel_t *k, const zc_target_t *t, FILE *out) {
     int64_t bx = k->block[0];
     int64_t by = k->n_block > 1 ? k->block[1] : 1;
-    int64_t bt = bx * by;
     bool has_scalars = false;
     for (int i = 0; i < k->n_params; ++i) if (k->params[i].access == ZACC_NONE) has_scalars = true;
     bool has_16b_sc = has_16b_scalar_store_stmts(k, k->body, k->n_body);
 
     fprintf(out, "#version 450\n// Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python)\n");
     fprintf(out, "// Kernel: %s | Target: %s (Vulkan GLSL 4.50 -> SPIR-V)\n\n", k->name, t->id);
+    if (k->uses_block_sum || k->uses_block_max) {
+        fputs("#extension GL_KHR_shader_subgroup_basic : enable\n#extension GL_KHR_shader_subgroup_arithmetic : enable\n\n", out);
+    }
     fprintf(out, "layout(local_size_x = %" PRId64 ", local_size_y = %" PRId64 ", local_size_z = 1) in;\n\n", bx, by);
     if (has_scalars) {
         fputs("layout(push_constant) uniform ZeroPushConstants {\n", out);
@@ -2281,9 +2586,11 @@ bool zc_emit_kernel_vulkan(const zc_module_t *mod, const zc_kernel_t *k, const z
         fputs(";\n", out);
     }
     if (k->uses_block_sum || k->uses_block_max) {
-        fprintf(out, "shared float _zero_reduce_scratch[%" PRId64 "];\n", bt);
+        fputs("shared float _zero_reduce_scratch[64];\n", out);
     }
     if (k->n_shared > 0 || k->uses_block_sum || k->uses_block_max) fputc('\n', out);
+    fputs("float zero_v4_max_elem(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }\n"
+          "float zero_v4_sum_elem(vec4 v) { return (v.x + v.y) + (v.z + v.w); }\n\n", out);
 
     if (k->uses_bf16 || k->uses_fp16) {
         fputs(
@@ -2296,26 +2603,27 @@ bool zc_emit_kernel_vulkan(const zc_module_t *mod, const zc_kernel_t *k, const z
             out
         );
     }
-    uint32_t init_stride = 0;
-    if (bt > 1) {
-        init_stride = 1u;
-        while ((int64_t)(init_stride << 1u) < bt) init_stride <<= 1u;
-    }
     if (k->uses_block_sum) {
-        fprintf(out,
+        fputs(
             "float zero_block_sum(float v) {\n"
-            "    uint lt = gl_LocalInvocationIndex; _zero_reduce_scratch[lt] = v; barrier();\n"
-            "    for (uint s = %uu; s > 0u; s >>= 1u) { if (lt < s && (lt + s) < %" PRId64 "u) _zero_reduce_scratch[lt] += _zero_reduce_scratch[lt + s]; barrier(); }\n"
-            "    float res = _zero_reduce_scratch[0]; barrier(); return res;\n}\n\n",
-            init_stride, bt);
+            "    v = subgroupAdd(v);\n"
+            "    if (gl_SubgroupInvocationID == 0u) _zero_reduce_scratch[gl_SubgroupID] = v;\n"
+            "    barrier();\n"
+            "    float res = 0.0;\n"
+            "    for (uint s = 0u; s < gl_NumSubgroups; ++s) res += _zero_reduce_scratch[s];\n"
+            "    barrier(); return res;\n}\n\n",
+            out);
     }
     if (k->uses_block_max) {
-        fprintf(out,
+        fputs(
             "float zero_block_max(float v) {\n"
-            "    uint lt = gl_LocalInvocationIndex; _zero_reduce_scratch[lt] = v; barrier();\n"
-            "    for (uint s = %uu; s > 0u; s >>= 1u) { if (lt < s && (lt + s) < %" PRId64 "u) _zero_reduce_scratch[lt] = max(_zero_reduce_scratch[lt], _zero_reduce_scratch[lt + s]); barrier(); }\n"
-            "    float res = _zero_reduce_scratch[0]; barrier(); return res;\n}\n\n",
-            init_stride, bt);
+            "    v = subgroupMax(v);\n"
+            "    if (gl_SubgroupInvocationID == 0u) _zero_reduce_scratch[gl_SubgroupID] = v;\n"
+            "    barrier();\n"
+            "    float res = _zero_reduce_scratch[0];\n"
+            "    for (uint s = 1u; s < gl_NumSubgroups; ++s) res = max(res, _zero_reduce_scratch[s]);\n"
+            "    barrier(); return res;\n}\n\n",
+            out);
     }
     zc_kc_t kc;
     memset(&kc, 0, sizeof(kc));

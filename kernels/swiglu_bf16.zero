@@ -1,0 +1,17 @@
+T: const = 256
+BLOCK_ELEMS: const = 4 * T
+
+@kernel(grid=(ceildiv(N, BLOCK_ELEMS),), block=(T,))
+def swiglu_bf16(
+    N: dim,
+    gate: In[bf16, N],
+    up: In[bf16, N],
+    out: Out[bf16, N],
+):
+    requires(N > 0 and N % BLOCK_ELEMS == 0)
+    requires(bounded(gate, 32.0) and bounded(up, 1024.0))
+    j = bid(0) * BLOCK_ELEMS + 4 * tid(0)
+    g = load4(gate, j)
+    u = load4(up, j)
+    sig = 1.0 / (1.0 + exp(-g))
+    store4(out, j, (g * sig) * u)
