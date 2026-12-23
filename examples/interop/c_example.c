@@ -5,6 +5,8 @@
  *      examples/interop/c_example.c build/add_rms/add_rms.c -lm -o add_rms_demo
  *   ./add_rms_demo
  */
+#define _POSIX_C_SOURCE 200112L
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

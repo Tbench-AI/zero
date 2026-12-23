@@ -189,3 +189,27 @@ jobs:
             xcrun -sdk macosx metal -std=metal3.1 -c "$f" -o "${f%.metal}.air"
           done
           ls -lh dist_build/*.air
+
+  native-zeroc-compiler:
+    name: Stage-1 Native Zero Compiler (zeroc C11 + libz3, zero Python runtime)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and native libz3 (zero Python required)
+        run: sudo apt-get update && sudo apt-get install -y clang libz3-4 libz3-dev
+      - name: Build zeroc under Clang ASan/UBSan (-std=c11 -Wall -Wextra -Werror)
+        run: |
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            native/zeroc.c native/zero_lexer_parser.c native/zero_verify_native.c native/zero_codegen_native.c \
+            -o native/zeroc -ldl -lm
+          ./native/zeroc version
+      - name: Verify negative counterexamples (Z1001/Z1401) and positive 6-target check natively
+        run: |
+          ! ./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
+          ! ./native/zeroc check examples/unsafe_barrier.zero --target cuda:sm90
+          ./native/zeroc check kernels/softmax.zero --target all
+          ./native/zeroc check kernels/gemm.zero --target all
+      - name: Compile and run standalone native Zero programs (Tier-1 fn + Tier-2 @kernel + Zero-in-Zero lexer)
+        run: |
+          ./native/zeroc run examples/native_ai_app.zero --cc clang --runtime runtime
+          ./native/zeroc run examples/selfhost_lexer.zero --cc clang --runtime runtime

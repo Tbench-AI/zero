@@ -1,0 +1,60 @@
+# Stage-1 Self-Hosting Proof of Concept: A Zero Token Lexer written IN Zero itself!
+# Scans `.zero` source text byte-by-byte in native compiled Zero code (zero Python runtime).
+
+struct LexSummary:
+    identifiers: i64
+    numbers: i64
+    operators: i64
+    lines: i64
+
+fn is_alpha(c: i64) -> bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fn is_digit(c: i64) -> bool:
+    return c >= 48 and c <= 57
+
+fn is_alnum(c: i64) -> bool:
+    return is_alpha(c) or is_digit(c)
+
+fn lex_zero_source(src: str) -> LexSummary:
+    let n: i64 = str_len(src)
+    var i: i64 = 0
+    var idents: i64 = 0
+    var nums: i64 = 0
+    var ops: i64 = 0
+    var lines: i64 = 1
+
+    while i < n:
+        let c: i64 = str_byte(src, i)
+        if c == 10:
+            lines = lines + 1
+            i = i + 1
+        elif c == 32 or c == 9 or c == 13:
+            i = i + 1
+        elif c == 35:
+            while i < n and str_byte(src, i) != 10:
+                i = i + 1
+        elif is_alpha(c):
+            idents = idents + 1
+            i = i + 1
+            while i < n and is_alnum(str_byte(src, i)):
+                i = i + 1
+        elif is_digit(c):
+            nums = nums + 1
+            i = i + 1
+            while i < n and is_digit(str_byte(src, i)):
+                i = i + 1
+        else:
+            ops = ops + 1
+            i = i + 1
+
+    return LexSummary(idents, nums, ops, lines)
+
+fn main() -> i32:
+    let sample: str = "T: const = 64\n@kernel(grid=(N,), block=(T,))\ndef add(N: dim): y[0] = x[0] + 1\n"
+    let s = lex_zero_source(sample)
+    assert(s.identifiers == 13)
+    assert(s.numbers == 4)
+    assert(s.lines == 4)
+    print("ZERO SELF-HOST LEXER OK | idents=", s.identifiers, " nums=", s.numbers, " ops=", s.operators, " lines=", s.lines)
+    return 0

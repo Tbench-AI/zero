@@ -164,9 +164,36 @@ Aliases accepted by `--target`: `all`, `cuda`, `hip`, `rocm`, `metal`, `apple`, 
 
 ---
 
+## Stage-1 Native Zero (`native/zeroc` — Zero Python Runtime)
+
+Zero is a **two-tier native language** in a single `.zero` file:
+- **Tier 1 — Zero Host Language (`fn`, `struct`, `let`/`var`, `for`/`while`/`if`, native 16-byte aligned tensors, `launch`):** Compiles directly to standalone native OS executables with zero Python interpreter, zero GIL, and zero GC pauses.
+- **Tier 2 — Verified `@kernel` Subset:** Formally proved via `libz3` and compiled to NVIDIA CUDA, AMD ROCm HIP, Apple Metal, Vulkan SPIR-V, and portable C11.
+
+Build and run the standalone native C11 compiler (`native/zeroc`, links `libz3` dynamically at runtime with zero Python):
+
+```bash
+# Build standalone native compiler (Linux/macOS; on Windows use zig cc / gcc)
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  native/zeroc.c native/zero_lexer_parser.c native/zero_verify_native.c native/zero_codegen_native.c \
+  -o native/zeroc -ldl -lm
+
+# Verify kernels directly against libz3 (no Python)
+./native/zeroc version
+./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
+./native/zeroc check kernels/softmax.zero --target all
+
+# Compile & run standalone Zero programs (Tier-1 fn + Tier-2 @kernel + Zero-in-Zero lexer)
+./native/zeroc run examples/native_ai_app.zero
+./native/zeroc run examples/selfhost_lexer.zero
+```
+
+---
+
 ## Verification & CI Honesty
 
-Every push runs live GitHub Actions CI across **5 real native vendor compilers**:
+Every push runs live GitHub Actions CI across **5 real native vendor compilers + Stage-1 native `zeroc`**:
+- **Stage-1 Native `zeroc` Compiler (`native-zeroc-compiler`):** Built with Clang ASan/UBSan (`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`), dynamically loading `libz3.so` with zero Python, proving negative counterexamples (`Z1001`/`Z1401`), verifying kernels across all 6 targets, and compiling & executing `examples/native_ai_app.zero` and `examples/selfhost_lexer.zero` natively.
 - **Python 3.11 / 3.12 / 3.13** on `ubuntu-latest` and `windows-latest` (`compileall -W error::SyntaxWarning` + full unit, ecosystem, and adversarial soundness regression suites).
 - **NVIDIA CUDA compilation** using real `nvcc` inside `nvidia/cuda:12.8.0-devel-ubuntu22.04` targeting `-arch=sm_90` and `-arch=sm_100` for all 10 kernels.
 - **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` for all 10 kernels.

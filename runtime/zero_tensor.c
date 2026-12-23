@@ -40,6 +40,56 @@ float zero_rt_bf16_to_f32(uint16_t h) {
     return f;
 }
 
+uint16_t zero_rt_f32_to_fp16(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(uint32_t));
+    uint32_t sign = (u >> 16) & 0x8000u;
+    uint32_t exp = (u >> 23) & 0xffu;
+    uint32_t mant = u & 0x007fffffu;
+    if (exp == 255u) {
+        return (uint16_t)(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+    }
+    int32_t e = (int32_t)exp - 127 + 15;
+    if (e >= 31) {
+        return (uint16_t)(sign | 0x7c00u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return (uint16_t)sign;
+        }
+        mant = (mant | 0x00800000u) >> (14 - e);
+        return (uint16_t)(sign | ((mant + 1u) >> 1));
+    }
+    return (uint16_t)(sign | (((uint32_t)e) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+float zero_rt_fp16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (mant != 0u) {
+            exp = 127u - 14u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                exp -= 1u;
+            }
+            mant &= 0x03ffu;
+            u = sign | (exp << 23) | (mant << 13);
+        } else {
+            u = sign;
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7f800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
 int zero_tensor_alloc(zero_tensor_t *t, zero_dtype_t dtype, uint32_t ndim, const uint64_t *shape) {
     if (!t || !shape || ndim == 0u || ndim > 4u) {
         return -1;
@@ -124,6 +174,14 @@ int zero_tensor_fill_f32(zero_tensor_t *t, float value) {
         const uint16_t bv = zero_rt_f32_to_bf16(value);
         for (uint64_t i = 0ULL; i < t->numel; ++i) {
             p[i] = bv;
+        }
+        return 0;
+    }
+    if (t->dtype == ZERO_DTYPE_FP16) {
+        uint16_t *p = (uint16_t *)t->data;
+        const uint16_t hv = zero_rt_f32_to_fp16(value);
+        for (uint64_t i = 0ULL; i < t->numel; ++i) {
+            p[i] = hv;
         }
         return 0;
     }

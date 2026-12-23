@@ -7,3 +7,8 @@ dist/
 *.egg-info/
 .pytest_cache/
 uv.lock
+native/zeroc
+native/zeroc.exe
+*.zero_gen.c
+*.zero_bin
+*.zero_bin.exe

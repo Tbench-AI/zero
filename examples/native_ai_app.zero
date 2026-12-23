@@ -1,0 +1,53 @@
+# Standalone Tbench Zero Program (Tier-1 Native Host + Tier-2 Verified @kernel)
+# Compiled directly to a native OS executable by `zeroc` with ZERO Python runtime.
+
+T: const = 64
+
+struct RunStats:
+    elements: i64
+    rc: i32
+    checksum: f32
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def swiglu_fused(
+    N: dim,
+    gate: In[f32, N],
+    up: In[f32, N],
+    out: Out[f32, N],
+):
+    requires(N > 0)
+    requires(bounded(gate, 16.0) and bounded(up, 16.0))
+    i = bid(0) * T + tid(0)
+    if i < N:
+        g = gate[i]
+        out[i] = (g / (1.0 + exp(-g))) * up[i]
+
+fn compute_checksum(t: Tensor, n: i64) -> f32:
+    var acc: f32 = 0.0
+    for i in range(0, n, 1):
+        acc = acc + tensor_get(t, i)
+    return acc
+
+fn main() -> i32:
+    let n: i64 = 128
+    let gate = tensor_f32(n)
+    let up = tensor_f32(n)
+    let out = tensor_f32(n)
+    tensor_fill(gate, 1.0)
+    tensor_fill(up, 2.0)
+
+    let rc: i32 = launch swiglu_fused(n, gate, up, out)
+    assert(rc == 0)
+
+    let y0: f32 = tensor_get(out, 0)
+    let expected: f32 = (1.0 / (1.0 + exp(-1.0))) * 2.0
+    assert(abs(y0 - expected) < 0.0001)
+
+    let sum_val: f32 = compute_checksum(out, n)
+    let stats = RunStats(n, rc, sum_val)
+    print("ZERO NATIVE APP OK | elements=", stats.elements, " rc=", stats.rc, " y0=", y0, " sum=", stats.checksum)
+
+    tensor_free(gate)
+    tensor_free(up)
+    tensor_free(out)
+    return 0

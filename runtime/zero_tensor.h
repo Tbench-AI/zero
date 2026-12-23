@@ -38,6 +38,8 @@ int zero_tensor_fill_f32(zero_tensor_t *t, float value);
 float zero_tensor_max_abs_diff_f32(const zero_tensor_t *a, const zero_tensor_t *b);
 uint16_t zero_rt_f32_to_bf16(float f);
 float zero_rt_bf16_to_f32(uint16_t h);
+uint16_t zero_rt_f32_to_fp16(float f);
+float zero_rt_fp16_to_f32(uint16_t h);
 
 #ifdef __cplusplus
 }
