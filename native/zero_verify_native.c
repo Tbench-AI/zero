@@ -1497,7 +1497,8 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
     const zc_param_t *cp = find_kparam(vc->k, e->args[0]->name);
     const zc_param_t *ap = find_kparam(vc->k, e->args[1]->name);
     const zc_param_t *bp = find_kparam(vc->k, e->args[2]->name);
-    if (!cp || !ap || !bp || cp->n_dims != 2 || ap->n_dims != 2 || bp->n_dims != 2 || !cp->is_out || ap->is_out || bp->is_out) {
+    if (!cp || !ap || !bp || cp->n_dims != 2 || ap->n_dims != 2 || bp->n_dims != 2 ||
+        cp->access != ZACC_OUT || ap->access != ZACC_IN || bp->access != ZACC_IN) {
         vc->errors++;
         if (!vc->quiet) {
             fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16` requires 2D Out tensor C and 2D In tensors A, B.\n",

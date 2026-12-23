@@ -349,7 +349,7 @@ jobs:
   metal-compile:
     name: Apple Silicon Metal Compile (xcrun metal, Python + Native zeroc)
     needs: [verify-and-unit, native-zeroc-compiler]
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/download-artifact@v4
         with:

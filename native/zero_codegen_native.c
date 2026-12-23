@@ -1980,8 +1980,8 @@ static void msl_emit_expr(const zc_kc_t *kc, const zc_expr_t *e, const zc_target
             fprintf(out, "%s(", mfn); msl_emit_expr(kc, e->args[0], t, out); fputc(')', out); return;
         }
         if ((strcmp(e->name, "max") == 0 || strcmp(e->name, "min") == 0) && e->n_args == 2) {
-            bool lv = (k_infer_type(kc, e->args[0]) == ZTY_VEC4_F32);
-            bool rv = (k_infer_type(kc, e->args[1]) == ZTY_VEC4_F32);
+            bool lv = (kc_infer_ty(kc, e->args[0]) == ZTY_VEC4_F32);
+            bool rv = (kc_infer_ty(kc, e->args[1]) == ZTY_VEC4_F32);
             fprintf(out, "%s(", strcmp(e->name, "max") == 0 ? "metal::fmax" : "metal::fmin");
             if (!lv && rv) fputs("float4(", out);
             msl_emit_expr(kc, e->args[0], t, out);
