@@ -2,7 +2,7 @@
 
 **Write an AI/GPU kernel once. Prove memory bounds, alignment, integer safety, numerical preconditions, barrier uniformity, and shared-memory race freedom before launch. Compile cleanly to zero-dependency NVIDIA CUDA, AMD ROCm HIP, Apple Silicon Metal, Vulkan SPIR-V, and portable CPU C11.**
 
-Zero (`tbench-zero` v0.2.0) is an Apache-2.0 verifying multi-vendor AI/GPU kernel language, ahead-of-time (AOT) compiler, and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv`), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+Zero (`tbench-zero` v0.3.0) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv`), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
 
 ---
 
@@ -125,7 +125,7 @@ zero check build/swiglu_bwd.zero --target all
 zero plan --global-batch 64 --layers 40
 
 # 8. Pack and replay-verify a proof-carrying bundle
-zero pkg pack kernels/softmax.zero --build-dir build/softmax
+zero pkg pack kernels/softmax.zero build/softmax
 zero pkg verify build/softmax
 
 # 9. Benchmark locally or run RLVR proof-oracle evaluation
@@ -154,13 +154,15 @@ Aliases accepted by `--target`: `all`, `cuda`, `hip`, `rocm`, `metal`, `apple`, 
 
 | Document | Contents |
 |---|---|
-| [SPEC.md](SPEC.md) | Formal v0.2 language specification, dtypes (`f32`/`bf16`/`fp16`), intrinsics, ABI & exit codes |
+| [SPEC.md](SPEC.md) | Formal v0.3 language specification & EBNF grammar (Tier-1 Host Language + Tier-2 Verified `@kernel` Subset), types, ABI & exit codes |
+| [docs/LANGUAGE.md](docs/LANGUAGE.md) | Complete v0.3 syntax handbook (`fn`/`struct`/`let`/`var`/`while`/`for`/`launch` + `@kernel`) and diagnostic reference (`Z0000`–`Z2002`) |
+| [docs/STDLIB_AND_CLI.md](docs/STDLIB_AND_CLI.md) | Every Tier-1 native built-in (`Tensor`, `StrBuf`, `IVec`, strings, files, CLI args, math) + complete `zeroc` and `zero` CLI reference |
+| [docs/COOKBOOK.md](docs/COOKBOOK.md) | Copy-pasteable recipes: standalone CLI tools, single-file host+kernel apps, portable Softmax, autodiff/bindings, and Stage-2 bootstrap |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler stages, 6-backend lowering, host runtime guards (`rc 0..6`), phase-based C11 execution |
-| [docs/LANGUAGE.md](docs/LANGUAGE.md) | Complete `.zero` tutorial, math intrinsics, and full diagnostic reference (`Z0000`–`Z2002`) |
 | [docs/VERIFICATION.md](docs/VERIFICATION.md) | Mathematical specification of all 6 proof passes, outward-rounded binary32 intervals, and replaying `.smt2` certificates |
 | [docs/INTEROP.md](docs/INTEROP.md) | Calling Zero-compiled kernels from **Python / PyTorch**, **C / C++**, **Rust FFI**, and **Go `cgo`** |
-| [docs/USE_CASES.md](docs/USE_CASES.md) | Production workflows, heterogeneous GPU pooling (`zero-dist`), and v0.3+ native compiler roadmap |
-| [LIMITATIONS.md](LIMITATIONS.md) | Explicit Trusted Computing Base (TCB), v0.2 scope boundaries, and CI vs. live GPU hardware honesty |
+| [docs/USE_CASES.md](docs/USE_CASES.md) | Production workflows, heterogeneous GPU pooling (`zero-dist`), and Stage-3+ roadmap |
+| [LIMITATIONS.md](LIMITATIONS.md) | Explicit Trusted Computing Base (TCB), current scope boundaries, and CI vs. live GPU hardware honesty |
 
 ---
 
