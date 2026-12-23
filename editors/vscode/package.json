@@ -1,0 +1,29 @@
+{
+  "name": "zero-lang",
+  "displayName": "Tbench Zero (.zero)",
+  "description": "Syntax highlighting for Tbench Zero formally verified GPU kernels (.zero)",
+  "version": "0.1.0",
+  "publisher": "tbench-ai",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "zero",
+        "aliases": ["Zero", "zero"],
+        "extensions": [".zero"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zero",
+        "scopeName": "source.zero",
+        "path": "./syntaxes/zero.tmLanguage.json"
+      }
+    ]
+  }
+}

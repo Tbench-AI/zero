@@ -1,0 +1,511 @@
+"""Portable phase-based CPU C11 workgroup simulator backend (.c and .h)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .. import __version__
+from ..ir import (
+    AssignStmt,
+    BidExpr,
+    BinOp,
+    BlockSumExpr,
+    BoolLit,
+    BoundedExpr,
+    CastF32,
+    CeilDivExpr,
+    DimRef,
+    Dot4Expr,
+    Expr,
+    FloatLit,
+    ForStmt,
+    GlobalLoad,
+    GlobalStoreStmt,
+    IfStmt,
+    IntLit,
+    IsFiniteExpr,
+    KernelIR,
+    Load4Expr,
+    ScalarParam,
+    SelectExpr,
+    SharedLoad,
+    SharedStoreStmt,
+    SqrtExpr,
+    Stmt,
+    Store4Stmt,
+    SyncThreadsStmt,
+    TensorParam,
+    TidExpr,
+    UnaryOp,
+    VarRef,
+)
+from ..targets import TargetSpec
+
+
+def _split_and(expr: Expr) -> list[Expr]:
+    if isinstance(expr, BinOp) and expr.op == "and":
+        return _split_and(expr.left) + _split_and(expr.right)
+    return [expr]
+
+
+def _c_type(ty: str) -> str:
+    return {
+        "dim": "uint64_t",
+        "i32": "int32_t",
+        "i64": "int64_t",
+        "f32": "float",
+        "bool": "bool",
+        "vec4_f32": "zero_f32x4",
+    }[ty]
+
+
+def _dim_c(d: DimRef) -> str:
+    return str(d.const_val) if d.const_val is not None else f"(uint64_t)({d.name})"
+
+
+def _linear_offset_c(tp: TensorParam, idx_strs: list[str]) -> str:
+    if tp.rank == 1:
+        return f"(uint64_t)({idx_strs[0]})"
+    cur = f"(uint64_t)({idx_strs[0]})"
+    for ax in range(1, tp.rank):
+        cur = f"({cur} * {_dim_c(tp.shape[ax])} + (uint64_t)({idx_strs[ax]}))"
+    return cur
+
+
+def _stmt_contains_sync(st: Stmt) -> bool:
+    if isinstance(st, SyncThreadsStmt):
+        return True
+    if isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+        return True
+    if isinstance(st, ForStmt):
+        return any(_stmt_contains_sync(b) for b in st.body)
+    if isinstance(st, IfStmt):
+        return any(_stmt_contains_sync(b) for b in st.then_body) or any(_stmt_contains_sync(b) for b in st.else_body)
+    return False
+
+
+def _collect_local_vars(stmts: tuple[Stmt, ...], out: dict[str, str]) -> None:
+    for st in stmts:
+        if isinstance(st, AssignStmt):
+            out.setdefault(st.target, st.value.ty)
+        elif isinstance(st, ForStmt):
+            _collect_local_vars(st.body, out)
+        elif isinstance(st, IfStmt):
+            _collect_local_vars(st.then_body, out)
+            _collect_local_vars(st.else_body, out)
+
+
+def _cpu_param_sig(k: KernelIR) -> str:
+    parts: list[str] = []
+    for p in k.params:
+        if isinstance(p, TensorParam):
+            qual = "const " if p.access == "In" else ""
+            parts.append(f"{qual}float *{p.name}")
+        elif isinstance(p, ScalarParam):
+            parts.append(f"{_c_type(p.dtype)} {p.name}")
+    return ", ".join(parts)
+
+
+class _C11Emitter:
+    def __init__(self, kernel: KernelIR, target: TargetSpec) -> None:
+        self.k = kernel
+        self.t = target
+        self.tensors = kernel.tensor_params()
+        self.local_vars: dict[str, str] = {}
+        _collect_local_vars(kernel.body, self.local_vars)
+        self.param_names = {p.name for p in kernel.params}
+        self.bx = kernel.block[0]
+        self.by = kernel.block[1] if len(kernel.block) > 1 else 1
+        self.n_threads = kernel.block_threads
+        self.loop_vars: set[str] = set()
+        self._tmp_id = 0
+
+    def _next_tmp(self) -> int:
+        self._tmp_id += 1
+        return self._tmp_id
+
+    def expr(self, e: Expr, *, thread_ctx: bool) -> str:
+        if isinstance(e, IntLit):
+            return f"{e.value}LL"
+        if isinstance(e, FloatLit):
+            s = repr(float(e.value))
+            if "." not in s and "e" not in s and "E" not in s:
+                s += ".0"
+            return f"{s}f"
+        if isinstance(e, BoolLit):
+            return "true" if e.value else "false"
+        if isinstance(e, VarRef):
+            if e.ty == "dim":
+                return f"((int64_t)({e.name}))"
+            if e.name in self.param_names or e.name in self.loop_vars:
+                return e.name
+            if e.name in self.local_vars:
+                return f"_v_{e.name}[_lt]" if thread_ctx else f"_v_{e.name}[0]"
+            return e.name
+        if isinstance(e, BidExpr):
+            return "((int64_t)_bx)" if e.axis == 0 else "((int64_t)_by)"
+        if isinstance(e, TidExpr):
+            return "((int64_t)_tx)" if e.axis == 0 else "((int64_t)_ty)"
+        if isinstance(e, CeilDivExpr):
+            n = self.expr(e.num, thread_ctx=thread_ctx)
+            d = self.expr(e.den, thread_ctx=thread_ctx)
+            return f"((({n}) + ({d}) - 1LL) / ({d}))"
+        if isinstance(e, CastF32):
+            return f"((float)({self.expr(e.value, thread_ctx=thread_ctx)}))"
+        if isinstance(e, SqrtExpr):
+            return f"sqrtf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, UnaryOp):
+            op = "!" if e.op == "not" else "-"
+            return f"({op}({self.expr(e.operand, thread_ctx=thread_ctx)}))"
+        if isinstance(e, SelectExpr):
+            c = self.expr(e.cond, thread_ctx=thread_ctx)
+            t = self.expr(e.then_expr, thread_ctx=thread_ctx)
+            f = self.expr(e.else_expr, thread_ctx=thread_ctx)
+            return f"(({c}) ? ({t}) : ({f}))"
+        if isinstance(e, BinOp):
+            ls = self.expr(e.left, thread_ctx=thread_ctx)
+            rs = self.expr(e.right, thread_ctx=thread_ctx)
+            if e.op == "and":
+                return f"(({ls}) && ({rs}))"
+            if e.op == "or":
+                return f"(({ls}) || ({rs}))"
+            if e.op == "//":
+                return f"(({ls}) / ({rs}))"
+            if e.ty == "vec4_f32":
+                if e.left.ty == "vec4_f32" and e.right.ty == "vec4_f32":
+                    fn = {"+": "zero_v4_add", "-": "zero_v4_sub", "*": "zero_v4_mul", "/": "zero_v4_div"}[e.op]
+                    return f"{fn}({ls}, {rs})"
+                if e.left.ty == "vec4_f32" and e.right.ty == "f32":
+                    fn = {"+": "zero_v4_adds", "-": "zero_v4_subs", "*": "zero_v4_muls", "/": "zero_v4_divs"}[e.op]
+                    return f"{fn}({ls}, {rs})"
+                if e.left.ty == "f32" and e.right.ty == "vec4_f32":
+                    fn = {"+": "zero_v4_adds", "*": "zero_v4_muls"}[e.op]
+                    return f"{fn}({rs}, {ls})"
+            return f"(({ls}) {e.op} ({rs}))"
+        if isinstance(e, GlobalLoad):
+            tp = self.tensors[e.tensor]
+            off = _linear_offset_c(tp, [self.expr(i, thread_ctx=thread_ctx) for i in e.indices])
+            return f"{e.tensor}[{off}]"
+        if isinstance(e, SharedLoad):
+            idx = "".join(f"[{self.expr(i, thread_ctx=thread_ctx)}]" for i in e.indices)
+            return f"{e.array}{idx}"
+        if isinstance(e, Load4Expr):
+            tp = self.tensors[e.tensor]
+            off = _linear_offset_c(tp, [self.expr(i, thread_ctx=thread_ctx) for i in e.indices])
+            return f"zero_load4({e.tensor} + {off})"
+        if isinstance(e, Dot4Expr):
+            return f"zero_dot4({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
+        raise ValueError(f"Unsupported C11 expression: {e}")
+
+    def emit_inner_stmts(self, stmts: list[Stmt] | tuple[Stmt, ...], indent: str) -> list[str]:
+        out: list[str] = []
+        for st in stmts:
+            if isinstance(st, AssignStmt):
+                out.append(f"{indent}_v_{st.target}[_lt] = {self.expr(st.value, thread_ctx=True)};")
+            elif isinstance(st, SharedStoreStmt):
+                idx = "".join(f"[{self.expr(i, thread_ctx=True)}]" for i in st.indices)
+                out.append(f"{indent}{st.array}{idx} = {self.expr(st.value, thread_ctx=True)};")
+            elif isinstance(st, GlobalStoreStmt):
+                tp = self.tensors[st.tensor]
+                off = _linear_offset_c(tp, [self.expr(i, thread_ctx=True) for i in st.indices])
+                out.append(f"{indent}{st.tensor}[{off}] = {self.expr(st.value, thread_ctx=True)};")
+            elif isinstance(st, Store4Stmt):
+                tp = self.tensors[st.tensor]
+                off = _linear_offset_c(tp, [self.expr(i, thread_ctx=True) for i in st.indices])
+                out.append(f"{indent}zero_store4({st.tensor} + {off}, {self.expr(st.value, thread_ctx=True)});")
+            elif isinstance(st, ForStmt):
+                self.loop_vars.add(st.var)
+                tid = self._next_tmp()
+                stop_var = f"_z_stop_{tid}"
+                out.append(f"{indent}const int64_t {stop_var} = {self.expr(st.stop, thread_ctx=True)};")
+                out.append(
+                    f"{indent}for (int64_t {st.var} = {self.expr(st.start, thread_ctx=True)}; {st.var} < {stop_var}; {st.var} += {st.step}LL) {{"
+                )
+                out.extend(self.emit_inner_stmts(st.body, indent + "    "))
+                out.append(f"{indent}}}")
+                self.loop_vars.discard(st.var)
+            elif isinstance(st, IfStmt):
+                out.append(f"{indent}if ((bool)({self.expr(st.cond, thread_ctx=True)})) {{")
+                out.extend(self.emit_inner_stmts(st.then_body, indent + "    "))
+                if st.else_body:
+                    out.append(f"{indent}}} else {{")
+                    out.extend(self.emit_inner_stmts(st.else_body, indent + "    "))
+                out.append(f"{indent}}}")
+            else:
+                raise ValueError(f"Sync statement `{st}` cannot appear inside unsplittable inner block.")
+        return out
+
+    def emit_phased_stmts(self, stmts: tuple[Stmt, ...], indent: str) -> list[str]:
+        out: list[str] = []
+        pending: list[Stmt] = []
+
+        def flush_phase() -> None:
+            if not pending:
+                return
+            out.append(f"{indent}for (uint32_t _ty = 0; _ty < {self.by}u; ++_ty) {{")
+            out.append(f"{indent}    for (uint32_t _tx = 0; _tx < {self.bx}u; ++_tx) {{")
+            out.append(f"{indent}        const uint32_t _lt = _ty * {self.bx}u + _tx;")
+            out.append(f"{indent}        (void)_lt;")
+            out.extend(self.emit_inner_stmts(pending, indent + "        "))
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}}}")
+            pending.clear()
+
+        for st in stmts:
+            if isinstance(st, SyncThreadsStmt):
+                flush_phase()
+                out.append(f"{indent}/* barrier: sync_threads() */")
+            elif isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+                flush_phase()
+                w = self.t.subgroup_width
+                out.append(f"{indent}{{ /* workgroup reduction tree (subgroup width = {w}) */")
+                out.append(f"{indent}    float _red_in[{self.n_threads}];")
+                out.append(f"{indent}    for (uint32_t _ty = 0; _ty < {self.by}u; ++_ty) {{")
+                out.append(f"{indent}        for (uint32_t _tx = 0; _tx < {self.bx}u; ++_tx) {{")
+                out.append(f"{indent}            const uint32_t _lt = _ty * {self.bx}u + _tx;")
+                out.append(f"{indent}            _red_in[_lt] = {self.expr(st.value.value, thread_ctx=True)};")
+                out.append(f"{indent}        }}")
+                out.append(f"{indent}    }}")
+                out.append(
+                    f"{indent}    const float _red_total = zero_cpu_block_sum(_red_in, {self.n_threads}u, {w}u);"
+                )
+                out.append(f"{indent}    for (uint32_t _lt = 0; _lt < {self.n_threads}u; ++_lt) {{")
+                out.append(f"{indent}        _v_{st.target}[_lt] = _red_total;")
+                out.append(f"{indent}    }}")
+                out.append(f"{indent}}}")
+            elif isinstance(st, ForStmt) and _stmt_contains_sync(st):
+                flush_phase()
+                self.loop_vars.add(st.var)
+                tid = self._next_tmp()
+                stop_var = f"_z_stop_{tid}"
+                out.append(f"{indent}const int64_t {stop_var} = {self.expr(st.stop, thread_ctx=False)};")
+                out.append(
+                    f"{indent}for (int64_t {st.var} = {self.expr(st.start, thread_ctx=False)}; {st.var} < {stop_var}; {st.var} += {st.step}LL) {{"
+                )
+                out.extend(self.emit_phased_stmts(st.body, indent + "    "))
+                out.append(f"{indent}}}")
+                self.loop_vars.discard(st.var)
+            elif isinstance(st, IfStmt) and _stmt_contains_sync(st):
+                flush_phase()
+                out.append(f"{indent}if ((bool)({self.expr(st.cond, thread_ctx=False)})) {{")
+                out.extend(self.emit_phased_stmts(st.then_body, indent + "    "))
+                if st.else_body:
+                    out.append(f"{indent}}} else {{")
+                    out.extend(self.emit_phased_stmts(st.else_body, indent + "    "))
+                out.append(f"{indent}}}")
+            else:
+                pending.append(st)
+
+        flush_phase()
+        return out
+
+
+def emit_c11_header(kernel: KernelIR) -> str:
+    guard = f"ZERO_{kernel.name.upper()}_H"
+    sig = _cpu_param_sig(kernel)
+    return "\n".join(
+        [
+            f"/* Generated by Tbench Zero v{__version__} (Apache-2.0) */",
+            f"#ifndef {guard}",
+            f"#define {guard}",
+            "",
+            "#include <stdbool.h>",
+            "#include <stdint.h>",
+            "",
+            "#if defined(_WIN32)",
+            "#define ZERO_EXPORT __declspec(dllexport)",
+            "#else",
+            "#define ZERO_EXPORT",
+            "#endif",
+            "",
+            "#ifdef __cplusplus",
+            'extern "C" {',
+            "#endif",
+            "",
+            f"ZERO_EXPORT int zero_{kernel.name}_cpu({sig});",
+            "",
+            "#ifdef __cplusplus",
+            "}",
+            "#endif",
+            f"#endif /* {guard} */",
+            "",
+        ]
+    )
+
+
+def emit_c11_source(
+    kernel: KernelIR,
+    target: TargetSpec,
+    *,
+    verify_report: dict[str, Any] | None = None,
+) -> str:
+    em = _C11Emitter(kernel, target)
+    sig = _cpu_param_sig(kernel)
+    sha = (verify_report or {}).get("source_sha256", "")
+    vstatus = (verify_report or {}).get("status", "UNCHECKED")
+
+    lines: list[str] = [
+        f"/* Generated by Tbench Zero v{__version__} (Apache-2.0) */",
+        f"/* Kernel: {kernel.name} | Target: {target.id} (subgroup={target.subgroup_width}) */",
+        f"/* Verification: {vstatus} | Source SHA-256: {sha} */",
+        "",
+        f'#include "{kernel.name}.h"',
+        "#include <math.h>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "#include <string.h>",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define ZERO_MAYBE_UNUSED __attribute__((unused))",
+        "#else",
+        "#define ZERO_MAYBE_UNUSED",
+        "#endif",
+        "",
+        "typedef struct {",
+        "    float x;",
+        "    float y;",
+        "    float z;",
+        "    float w;",
+        "} zero_f32x4;",
+        "",
+        "static ZERO_MAYBE_UNUSED inline bool zero_ptrs_overlap(const void *a, uint64_t a_bytes, const void *b, uint64_t b_bytes) {",
+        "    if (a_bytes == 0ULL || b_bytes == 0ULL) return false;",
+        "    const uintptr_t pa = (uintptr_t)a;",
+        "    const uintptr_t pb = (uintptr_t)b;",
+        "    if (pa == pb) return true;",
+        "    if (pa < pb) return (uint64_t)(pb - pa) < a_bytes;",
+        "    return (uint64_t)(pa - pb) < b_bytes;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_load4(const float *p) {",
+        "    zero_f32x4 v;",
+        "    memcpy(&v, p, sizeof(zero_f32x4));",
+        "    return v;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline void zero_store4(float *p, zero_f32x4 v) {",
+        "    memcpy(p, &v, sizeof(zero_f32x4));",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_add(zero_f32x4 a, zero_f32x4 b) {",
+        "    zero_f32x4 r = {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_sub(zero_f32x4 a, zero_f32x4 b) {",
+        "    zero_f32x4 r = {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_mul(zero_f32x4 a, zero_f32x4 b) {",
+        "    zero_f32x4 r = {a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_div(zero_f32x4 a, zero_f32x4 b) {",
+        "    zero_f32x4 r = {a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_adds(zero_f32x4 a, float s) {",
+        "    zero_f32x4 r = {a.x + s, a.y + s, a.z + s, a.w + s}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_subs(zero_f32x4 a, float s) {",
+        "    zero_f32x4 r = {a.x - s, a.y - s, a.z - s, a.w - s}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_muls(zero_f32x4 a, float s) {",
+        "    zero_f32x4 r = {a.x * s, a.y * s, a.z * s, a.w * s}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_v4_divs(zero_f32x4 a, float s) {",
+        "    zero_f32x4 r = {a.x / s, a.y / s, a.z / s, a.w / s}; return r;",
+        "}",
+        "static ZERO_MAYBE_UNUSED inline float zero_dot4(zero_f32x4 a, zero_f32x4 b) {",
+        "    return ((a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w));",
+        "}",
+        "",
+    ]
+
+    if kernel.uses_block_sum:
+        lines.extend(
+            [
+                "static float zero_cpu_subgroup_sum(float *lanes, uint32_t w) {",
+                "    for (uint32_t delta = w >> 1; delta > 0u; delta >>= 1) {",
+                "        for (uint32_t i = 0u; i + delta < w; ++i) {",
+                "            lanes[i] = lanes[i] + lanes[i + delta];",
+                "        }",
+                "    }",
+                "    return lanes[0];",
+                "}",
+                "",
+                "static float zero_cpu_block_sum(const float *vals, uint32_t n_threads, uint32_t w) {",
+                "    float scratch[64];",
+                "    const uint32_t n_sub = n_threads / w;",
+                "    for (uint32_t s = 0u; s < n_sub; ++s) {",
+                "        float buf[64];",
+                "        for (uint32_t lane = 0u; lane < w; ++lane) {",
+                "            buf[lane] = vals[s * w + lane];",
+                "        }",
+                "        scratch[s] = zero_cpu_subgroup_sum(buf, w);",
+                "    }",
+                "    float top[64];",
+                "    for (uint32_t lane = 0u; lane < w; ++lane) {",
+                "        top[lane] = (lane < n_sub) ? scratch[lane] : 0.0f;",
+                "    }",
+                "    return zero_cpu_subgroup_sum(top, w);",
+                "}",
+                "",
+            ]
+        )
+
+    lines.append(f"ZERO_EXPORT int zero_{kernel.name}_cpu({sig}) {{")
+
+    # Runtime launch checks
+    for p in kernel.params:
+        if isinstance(p, ScalarParam) and p.dtype == "dim":
+            lines.append(f"    if ({p.name} > 2147483647ULL) return 4;")
+        if isinstance(p, ScalarParam) and p.dtype == "i64":
+            lines.append(f"    if ({p.name} < -2147483648LL || {p.name} > 2147483647LL) return 4;")
+        if isinstance(p, TensorParam):
+            lines.append(f"    if ({p.name} == NULL) return 1;")
+    for req in kernel.requires:
+        for atom in _split_and(req):
+            if isinstance(atom, BoundedExpr):
+                continue
+            if isinstance(atom, IsFiniteExpr):
+                lines.append(f"    if (!isfinite({em.expr(atom.value, thread_ctx=False)})) return 3;")
+            else:
+                lines.append(f"    if (!({em.expr(atom, thread_ctx=False)})) return 4;")
+    # Byte-range non-aliasing checks (after dimension contract checks so buffer sizes are bounded)
+    tensor_params = [p for p in kernel.params if isinstance(p, TensorParam)]
+    for tp in tensor_params:
+        size_expr = " * ".join([_dim_c(d) for d in tp.shape] + ["4ULL"])
+        lines.append(f"    const uint64_t _bytes_{tp.name} = {size_expr};")
+    out_tensors = [p for p in tensor_params if p.access == "Out"]
+    in_tensors = [p for p in tensor_params if p.access == "In"]
+    for ot in out_tensors:
+        for it in in_tensors:
+            lines.append(
+                f"    if (zero_ptrs_overlap({ot.name}, _bytes_{ot.name}, {it.name}, _bytes_{it.name})) return 6;"
+            )
+    for i_idx, ot1 in enumerate(out_tensors):
+        for ot2 in out_tensors[i_idx + 1 :]:
+            lines.append(
+                f"    if (zero_ptrs_overlap({ot1.name}, _bytes_{ot1.name}, {ot2.name}, _bytes_{ot2.name})) return 6;"
+            )
+
+    gx = em.expr(kernel.grid[0], thread_ctx=False)
+    gy = em.expr(kernel.grid[1], thread_ctx=False) if len(kernel.grid) > 1 else "1LL"
+    lines.append(f"    const int64_t _grid_x_i = {gx};")
+    lines.append(f"    const int64_t _grid_y_i = {gy};")
+    lines.append("    if (_grid_x_i <= 0LL || _grid_y_i <= 0LL) return 4;")
+    lines.append("    const uint64_t _grid_x = (uint64_t)_grid_x_i;")
+    lines.append("    const uint64_t _grid_y = (uint64_t)_grid_y_i;")
+    lines.append("    for (uint64_t _by = 0; _by < _grid_y; ++_by) {")
+    lines.append("        for (uint64_t _bx = 0; _bx < _grid_x; ++_bx) {")
+
+    # Workgroup shared buffers and thread-private state arrays
+    for sh in kernel.shared_allocs:
+        dims = "".join(f"[{d}]" for d in sh.shape)
+        lines.append(f"            float {sh.name}{dims};")
+        lines.append(f"            memset({sh.name}, 0, sizeof({sh.name}));")
+    for vname, vty in sorted(em.local_vars.items()):
+        lines.append(f"            {_c_type(vty)} _v_{vname}[{kernel.block_threads}];")
+        lines.append(f"            memset(_v_{vname}, 0, sizeof(_v_{vname}));")
+
+    lines.extend(em.emit_phased_stmts(kernel.body, "            "))
+
+    lines.append("        }")
+    lines.append("    }")
+    lines.append("    return 0;")
+    lines.append("}")
+    lines.append("")
+    return "\n".join(lines)

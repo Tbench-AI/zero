@@ -1,0 +1,16 @@
+# Deliberate GPU deadlock: `sync_threads()` placed inside a thread-dependent branch.
+# Run `zero check examples/unsafe_barrier.zero` to see Z3 prove divergence between two threads.
+
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def barrier_deadlock(N: dim, x: In[f32, N, T], y: Out[f32, N, T]):
+    requires(N > 0)
+    requires(bounded(x, 1024.0))
+    buf = shared(f32, T)
+    r = bid(0)
+    t = tid(0)
+    buf[t] = x[r, t]
+    if t < 128:
+        sync_threads()
+    y[r, t] = buf[t]

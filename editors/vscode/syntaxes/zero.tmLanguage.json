@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zero",
+  "scopeName": "source.zero",
+  "patterns": [
+    { "name": "comment.line.number-sign.zero", "match": "#.*$" },
+    { "name": "entity.name.decorator.zero", "match": "@kernel\\b" },
+    { "name": "keyword.control.zero", "match": "\\b(def|for|in|range|if|else|and|or|not|requires)\\b" },
+    { "name": "storage.type.zero", "match": "\\b(const|dim|i32|i64|f32|bool|In|Out)\\b" },
+    { "name": "support.function.builtin.zero", "match": "\\b(shared|bid|tid|load4|store4|dot4|block_sum|sync_threads|sqrt|ceildiv|isfinite|bounded)\\b" },
+    { "name": "constant.numeric.zero", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?\\b" },
+    { "name": "constant.language.zero", "match": "\\b(True|False)\\b" }
+  ]
+}

@@ -1,0 +1,13 @@
+"""Tbench Zero: formally verified portable GPU kernel language for CUDA, AMD ROCm HIP, and CPU C11."""
+
+from __future__ import annotations
+
+__version__ = "0.1.0"
+ZERO_VERIFY_SCHEMA = "zero.verify/0.1"
+ZERO_ABI_SCHEMA = "zero.abi/0.1"
+
+__all__ = [
+    "__version__",
+    "ZERO_ABI_SCHEMA",
+    "ZERO_VERIFY_SCHEMA",
+]

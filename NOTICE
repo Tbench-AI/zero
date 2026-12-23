@@ -1,0 +1,8 @@
+Tbench Zero
+Copyright 2026 Tbench Inc.
+
+This product includes software developed at Tbench Inc. (https://tbench.in).
+
+Generated CUDA (.cu), HIP (.hip), and C11 (.c/.h) kernel files emitted by
+Tbench Zero incorporate Tbench Zero's small reduction and launcher helper
+templates licensed under the Apache License, Version 2.0.

@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tbench-zero"
+version = "0.1.0"
+description = "Formally verified portable GPU kernel language compiling to NVIDIA CUDA, AMD ROCm HIP, and portable CPU C11."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Tbench Inc.", email = "support@tbench.in" }]
+requires-python = ">=3.11"
+keywords = [
+  "gpu",
+  "cuda",
+  "rocm",
+  "hip",
+  "formal-verification",
+  "z3",
+  "compiler",
+  "ai-kernels",
+  "deep-learning",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+verify = ["z3-solver>=4.13"]
+test = ["pytest>=8.0", "numpy>=2.0"]
+
+[project.urls]
+Homepage = "https://tbench.in"
+Repository = "https://github.com/Tbench-AI/zero"
+Issues = "https://github.com/Tbench-AI/zero/issues"
+Documentation = "https://github.com/Tbench-AI/zero#readme"
+
+[project.scripts]
+zero = "tbench_zero.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
