@@ -54,6 +54,7 @@ typedef Z3_model (*fn_Z3_solver_get_model)(Z3_context, Z3_solver);
 typedef void (*fn_Z3_model_inc_ref)(Z3_context, Z3_model);
 typedef void (*fn_Z3_model_dec_ref)(Z3_context, Z3_model);
 typedef const char *(*fn_Z3_model_to_string)(Z3_context, Z3_model);
+typedef void (*fn_Z3_finalize_memory)(void);
 typedef const char *(*fn_Z3_get_error_msg)(Z3_context, int);
 typedef int (*fn_Z3_get_error_code)(Z3_context);
 
@@ -77,6 +78,7 @@ typedef struct {
     fn_Z3_model_to_string model_to_string;
     fn_Z3_get_error_msg get_error_msg;
     fn_Z3_get_error_code get_error_code;
+    fn_Z3_finalize_memory finalize_memory;
 } zero_z3_api_t;
 
 static inline zero_dl_handle_t zero_dl_open(const char *path) {
@@ -191,6 +193,10 @@ static inline bool zero_z3_load(zero_z3_api_t *api, const char *hint_path) {
     ZERO_LOAD_Z3_SYM(model_to_string, "Z3_model_to_string");
     ZERO_LOAD_Z3_SYM(get_error_msg, "Z3_get_error_msg");
     ZERO_LOAD_Z3_SYM(get_error_code, "Z3_get_error_code");
+    {
+        void *_fm = zero_dl_sym(api->handle, "Z3_finalize_memory");
+        if (_fm) memcpy(&api->finalize_memory, &_fm, sizeof(api->finalize_memory));
+    }
 
 #undef ZERO_LOAD_Z3_SYM
     return true;
@@ -198,6 +204,7 @@ static inline bool zero_z3_load(zero_z3_api_t *api, const char *hint_path) {
 
 static inline void zero_z3_unload(zero_z3_api_t *api) {
     if (api && api->handle) {
+        if (api->finalize_memory) api->finalize_memory();
         zero_dl_close(api->handle);
         memset(api, 0, sizeof(*api));
     }
