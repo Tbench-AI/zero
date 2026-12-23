@@ -8,7 +8,14 @@ from typing import Literal
 from .diagnostics import Span
 
 ScalarType = Literal["dim", "i32", "i64", "f32", "bool"]
+TensorDtype = Literal["f32", "bf16", "fp16"]
 ValueType = Literal["dim", "i32", "i64", "f32", "bool", "vec4_f32"]
+
+_TENSOR_DTYPE_BYTES: dict[str, int] = {
+    "f32": 4,
+    "bf16": 2,
+    "fp16": 2,
+}
 
 
 @dataclass(frozen=True)
@@ -26,7 +33,7 @@ class DimRef:
 class TensorParam:
     name: str
     access: Literal["In", "Out"]
-    dtype: Literal["f32"]
+    dtype: TensorDtype
     shape: tuple[DimRef, ...]
     span: Span
 
@@ -36,7 +43,11 @@ class TensorParam:
 
     @property
     def elem_bytes(self) -> int:
-        return 4
+        return _TENSOR_DTYPE_BYTES[self.dtype]
+
+    @property
+    def vec4_align_bytes(self) -> int:
+        return 4 * self.elem_bytes
 
     def format_type(self) -> str:
         dims = ", ".join(d.format() for d in self.shape)
@@ -116,7 +127,7 @@ class TidExpr(Expr):
 
 @dataclass(frozen=True)
 class BinOp(Expr):
-    op: str  # +, -, *, /, %, ==, !=, <, <=, >, >=, and, or
+    op: str  # +, -, *, /, //, %, ==, !=, <, <=, >, >=, and, or
     left: Expr
     right: Expr
 
@@ -148,6 +159,43 @@ class CastF32(Expr):
 @dataclass(frozen=True)
 class SqrtExpr(Expr):
     value: Expr
+
+
+@dataclass(frozen=True)
+class ExpExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class LogExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class SinExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class CosExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class AbsExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class MaxExpr(Expr):
+    left: Expr
+    right: Expr
+
+
+@dataclass(frozen=True)
+class MinExpr(Expr):
+    left: Expr
+    right: Expr
 
 
 @dataclass(frozen=True)
@@ -187,6 +235,11 @@ class Dot4Expr(Expr):
 
 @dataclass(frozen=True)
 class BlockSumExpr(Expr):
+    value: Expr
+
+
+@dataclass(frozen=True)
+class BlockMaxExpr(Expr):
     value: Expr
 
 
@@ -259,6 +312,11 @@ class KernelIR:
     var_types: dict[str, ValueType]
     span: Span
     uses_block_sum: bool = False
+    uses_block_max: bool = False
+
+    @property
+    def uses_block_reduce(self) -> bool:
+        return self.uses_block_sum or self.uses_block_max
 
     @property
     def block_threads(self) -> int:
@@ -278,6 +336,9 @@ class KernelIR:
 
     def dim_names(self) -> tuple[str, ...]:
         return tuple(p.name for p in self.params if isinstance(p, ScalarParam) and p.dtype == "dim")
+
+    def uses_dtype(self, dtype: str) -> bool:
+        return any(isinstance(p, TensorParam) and p.dtype == dtype for p in self.params)
 
 
 @dataclass(frozen=True)
@@ -313,6 +374,20 @@ def format_expr(e: Expr) -> str:
         return f"f32({format_expr(e.value)})"
     if isinstance(e, SqrtExpr):
         return f"sqrt({format_expr(e.value)})"
+    if isinstance(e, ExpExpr):
+        return f"exp({format_expr(e.value)})"
+    if isinstance(e, LogExpr):
+        return f"log({format_expr(e.value)})"
+    if isinstance(e, SinExpr):
+        return f"sin({format_expr(e.value)})"
+    if isinstance(e, CosExpr):
+        return f"cos({format_expr(e.value)})"
+    if isinstance(e, AbsExpr):
+        return f"abs({format_expr(e.value)})"
+    if isinstance(e, MaxExpr):
+        return f"max({format_expr(e.left)}, {format_expr(e.right)})"
+    if isinstance(e, MinExpr):
+        return f"min({format_expr(e.left)}, {format_expr(e.right)})"
     if isinstance(e, IsFiniteExpr):
         return f"isfinite({format_expr(e.value)})"
     if isinstance(e, BoundedExpr):
@@ -330,6 +405,8 @@ def format_expr(e: Expr) -> str:
         return f"dot4({format_expr(e.left)}, {format_expr(e.right)})"
     if isinstance(e, BlockSumExpr):
         return f"reduce.workgroup.add({format_expr(e.value)})"
+    if isinstance(e, BlockMaxExpr):
+        return f"reduce.workgroup.max({format_expr(e.value)})"
     return repr(e)
 
 

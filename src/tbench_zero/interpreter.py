@@ -13,15 +13,19 @@ from typing import Any
 
 from .codegen.c11 import emit_c11_header, emit_c11_source
 from .ir import (
+    AbsExpr,
     AssignStmt,
     BidExpr,
     BinOp,
+    BlockMaxExpr,
     BlockSumExpr,
     BoolLit,
     BoundedExpr,
     CastF32,
     CeilDivExpr,
+    CosExpr,
     Dot4Expr,
+    ExpExpr,
     Expr,
     FloatLit,
     ForStmt,
@@ -32,10 +36,14 @@ from .ir import (
     IsFiniteExpr,
     KernelIR,
     Load4Expr,
+    LogExpr,
+    MaxExpr,
+    MinExpr,
     ScalarParam,
     SelectExpr,
     SharedLoad,
     SharedStoreStmt,
+    SinExpr,
     SqrtExpr,
     Stmt,
     Store4Stmt,
@@ -50,6 +58,46 @@ from .targets import TargetSpec
 
 def _f32(x: float) -> float:
     return float(struct.unpack("<f", struct.pack("<f", float(x)))[0])
+
+
+def f32_to_bf16_u16(x: float) -> int:
+    u = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    if (u & 0x7FFFFFFF) > 0x7F800000:
+        return ((u >> 16) | 0x0040) & 0xFFFF
+    bias = 0x7FFF + ((u >> 16) & 1)
+    return ((u + bias) >> 16) & 0xFFFF
+
+
+def bf16_u16_to_f32(h: int) -> float:
+    u = (int(h) & 0xFFFF) << 16
+    return float(struct.unpack("<f", struct.pack("<I", u))[0])
+
+
+def f32_to_fp16_u16(x: float) -> int:
+    try:
+        return struct.unpack("<H", struct.pack("<e", float(x)))[0]
+    except OverflowError:
+        return 0x7C00 if x > 0 else 0xFC00
+
+
+def fp16_u16_to_f32(h: int) -> float:
+    return _f32(struct.unpack("<e", struct.pack("<H", int(h) & 0xFFFF))[0])
+
+
+def _read_elem(dtype: str, val: Any) -> float:
+    if dtype == "bf16":
+        return bf16_u16_to_f32(int(val)) if isinstance(val, int) else bf16_u16_to_f32(f32_to_bf16_u16(float(val)))
+    if dtype == "fp16":
+        return fp16_u16_to_f32(int(val)) if isinstance(val, int) else fp16_u16_to_f32(f32_to_fp16_u16(float(val)))
+    return _f32(float(val))
+
+
+def _write_elem(dtype: str, fval: float) -> Any:
+    if dtype == "bf16":
+        return f32_to_bf16_u16(fval)
+    if dtype == "fp16":
+        return f32_to_fp16_u16(fval)
+    return _f32(fval)
 
 
 def _v4_op(op: str, a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -85,10 +133,31 @@ def _subgroup_sum_f32(vals: list[float], w: int) -> float:
     return top[0]
 
 
+def _subgroup_max_f32(vals: list[float], w: int) -> float:
+    n = len(vals)
+    n_sub = n // w
+    scratch = [-3.402823466e38] * n_sub
+    for s in range(n_sub):
+        lanes = [_f32(vals[s * w + i]) for i in range(w)]
+        delta = w >> 1
+        while delta > 0:
+            for i in range(w - delta):
+                lanes[i] = max(lanes[i], lanes[i + delta])
+            delta >>= 1
+        scratch[s] = lanes[0]
+    top = [scratch[i] if i < n_sub else -3.402823466e38 for i in range(w)]
+    delta = w >> 1
+    while delta > 0:
+        for i in range(w - delta):
+            top[i] = max(top[i], top[i + delta])
+        delta >>= 1
+    return top[0]
+
+
 def _stmt_has_sync(st: Stmt) -> bool:
     if isinstance(st, SyncThreadsStmt):
         return True
-    if isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+    if isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
         return True
     if isinstance(st, ForStmt):
         return any(_stmt_has_sync(b) for b in st.body)
@@ -159,6 +228,29 @@ def simulate_kernel(
         if isinstance(e, SqrtExpr):
             v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
             return _f32(math.sqrt(v))
+        if isinstance(e, ExpExpr):
+            v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
+            return _f32(math.exp(v))
+        if isinstance(e, LogExpr):
+            v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
+            return _f32(math.log(v))
+        if isinstance(e, SinExpr):
+            v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
+            return _f32(math.sin(v))
+        if isinstance(e, CosExpr):
+            v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
+            return _f32(math.cos(v))
+        if isinstance(e, AbsExpr):
+            v = _f32(float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs)))
+            return _f32(abs(v))
+        if isinstance(e, MaxExpr):
+            a = _f32(float(eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)))
+            b = _f32(float(eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)))
+            return max(a, b)
+        if isinstance(e, MinExpr):
+            a = _f32(float(eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)))
+            b = _f32(float(eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)))
+            return min(a, b)
         if isinstance(e, IsFiniteExpr):
             v = float(eval_expr(e.value, env, bx, by, tx, ty, shared_bufs))
             return math.isfinite(v)
@@ -225,7 +317,7 @@ def simulate_kernel(
             tp = tensors[e.tensor]
             idxs = tuple(int(eval_expr(i, env, bx, by, tx, ty, shared_bufs)) for i in e.indices)
             off = flat_index(tp, idxs)
-            return _f32(args[e.tensor][off])
+            return _read_elem(tp.dtype, args[e.tensor][off])
         if isinstance(e, Load4Expr):
             tp = tensors[e.tensor]
             idxs = tuple(int(eval_expr(i, env, bx, by, tx, ty, shared_bufs)) for i in e.indices)
@@ -234,7 +326,12 @@ def simulate_kernel(
                 raise IndexError(f"Global vec4 OOB on `{tp.name}`: {idxs[-1]}..{idxs[-1]+3} >= {shape[-1]}.")
             off = flat_index(tp, idxs)
             buf = args[e.tensor]
-            return (_f32(buf[off]), _f32(buf[off + 1]), _f32(buf[off + 2]), _f32(buf[off + 3]))
+            return (
+                _read_elem(tp.dtype, buf[off]),
+                _read_elem(tp.dtype, buf[off + 1]),
+                _read_elem(tp.dtype, buf[off + 2]),
+                _read_elem(tp.dtype, buf[off + 3]),
+            )
         if isinstance(e, Dot4Expr):
             a = eval_expr(e.left, env, bx, by, tx, ty, shared_bufs)
             b = eval_expr(e.right, env, bx, by, tx, ty, shared_bufs)
@@ -289,7 +386,7 @@ def simulate_kernel(
                 tp = tensors[st.tensor]
                 idxs = tuple(int(eval_expr(i, env, bx, by, tx, ty, shared_bufs)) for i in st.indices)
                 off = flat_index(tp, idxs)
-                args[st.tensor][off] = _f32(eval_expr(st.value, env, bx, by, tx, ty, shared_bufs))
+                args[st.tensor][off] = _write_elem(tp.dtype, float(eval_expr(st.value, env, bx, by, tx, ty, shared_bufs)))
             elif isinstance(st, Store4Stmt):
                 tp = tensors[st.tensor]
                 idxs = tuple(int(eval_expr(i, env, bx, by, tx, ty, shared_bufs)) for i in st.indices)
@@ -297,7 +394,7 @@ def simulate_kernel(
                 v = eval_expr(st.value, env, bx, by, tx, ty, shared_bufs)
                 buf = args[st.tensor]
                 for lane in range(4):
-                    buf[off + lane] = _f32(v[lane])
+                    buf[off + lane] = _write_elem(tp.dtype, float(v[lane]))
             elif isinstance(st, ForStmt):
                 sv = int(eval_expr(st.start, env, bx, by, tx, ty, shared_bufs))
                 ev = int(eval_expr(st.stop, env, bx, by, tx, ty, shared_bufs))
@@ -331,14 +428,18 @@ def simulate_kernel(
         for st in stmts:
             if isinstance(st, SyncThreadsStmt):
                 flush()
-            elif isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+            elif isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
                 flush()
                 vals: list[float] = []
                 for ty in range(by_dim):
                     for tx in range(bx_dim):
                         lt = ty * bx_dim + tx
                         vals.append(_f32(eval_expr(st.value.value, envs[lt], bx, by, tx, ty, shared_bufs)))
-                total = _subgroup_sum_f32(vals, subgroup_width)
+                total = (
+                    _subgroup_sum_f32(vals, subgroup_width)
+                    if isinstance(st.value, BlockSumExpr)
+                    else _subgroup_max_f32(vals, subgroup_width)
+                )
                 for lt in range(n_threads):
                     envs[lt][st.target] = total
             elif isinstance(st, ForStmt) and _stmt_has_sync(st):
@@ -427,7 +528,7 @@ def compile_and_load_c11(
     argtypes: list[Any] = []
     for p in kernel.params:
         if isinstance(p, TensorParam):
-            argtypes.append(ctypes.POINTER(ctypes.c_float))
+            argtypes.append(ctypes.POINTER(ctypes.c_float if p.dtype == "f32" else ctypes.c_uint16))
         elif isinstance(p, ScalarParam):
             if p.dtype == "dim":
                 argtypes.append(ctypes.c_uint64)

@@ -1,0 +1,16 @@
+T: const = 256
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def swiglu(
+    N: dim,
+    gate: In[f32, N],
+    up: In[f32, N],
+    out: Out[f32, N],
+):
+    requires(N > 0)
+    requires(bounded(gate, 32.0) and bounded(up, 1024.0))
+    i = bid(0) * T + tid(0)
+    if i < N:
+        g = gate[i]
+        sig = 1.0 / (1.0 + exp(-g))
+        out[i] = (g * sig) * up[i]

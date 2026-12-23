@@ -73,7 +73,7 @@ def gemm(
 | `Z0009` | Unsupported AST statement or disallowed Python construct | Stay within the `.zero` whitelist (no imports, lambdas, slices, `while`) |
 | `Z0010`–`Z0013` | Missing/invalid parameter type annotation or tensor shape | Annotate every parameter with `dim`, `i32`, `i64`, `f32`, `In[...]`, or `Out[...]` |
 | `Z0020`–`Z0028` | Literal overflow, undefined variable, type mismatch, reading `Out`, or rank mismatch | Match types/ranks explicitly; read only `In[...]` or `shared(...)` |
-| `Z0030`–`Z0031` | Unknown function call or bad intrinsic arguments | Call only built-in Zero intrinsics (`bid`, `tid`, `load4`, `store4`, `dot4`, `block_sum`, `sync_threads`, `ceildiv`, `f32`, `sqrt`) |
+| `Z0030`–`Z0032` | Unknown function call, bad intrinsic arguments, or nested `block_sum`/`block_max` | Call only built-in Zero intrinsics (`bid`, `tid`, `load4`, `store4`, `dot4`, `block_sum`, `block_max`, `sync_threads`, `ceildiv`, `f32`, `sqrt`, `exp`, `log`, `sin`, `cos`, `abs`, `max`, `min`) and assign `block_sum`/`block_max` directly to a local variable |
 | `Z0040` | Writing to read-only `In[...]` tensor | Write only to `Out[...]` tensors or `shared(...)` arrays |
 | `Z0041` | Reassigning local variable with a different type | Keep each local variable's static type fixed |
 | `Z0042` | Reassigning an immutable kernel parameter or loop index | Bind a new local variable instead of mutating parameters |
@@ -92,7 +92,7 @@ def gemm(
 | `Z1201` | 16B Alignment | `load4`/`store4` flat element offset is not proved divisible by `4` | Ensure leading stride and offset are multiples of `4` (`requires(D % BLOCK_SIZE == 0)`) |
 | `Z1202` | Vector Tail Bounds | `load4`/`store4` lanes `[off .. off + 3]` may exceed tensor size | Add divisibility precondition or guard `off + 3 < size` |
 | `Z1301` | Division Domain | Float denominator interval includes `0.0` or overflows `f32` | Add `requires(eps > 0.0 and isfinite(eps))` and `bounded(...)` contracts |
-| `Z1302` | Sqrt / Finite Domain | `sqrt(x)` argument may be `< 0.0` or expression may overflow to `Inf`/`NaN` | Ensure argument is proved nonnegative (e.g., sum of squares + `eps > 0.0`) and add `bounded(...)` |
+| `Z1302` | Math / Finite Domain | `sqrt(x)` `< 0`, `log(x)` `<= 0`, `exp(x)` `> 88.0`, or expression may overflow to `Inf`/`NaN` | Prove argument stays in valid finite domain (e.g., shift logits by `block_max` + `min(x - m, 0.0)` before `exp`, add `eps > 0` before `sqrt`/`log`) and tighten `bounded(...)` |
 | `Z1401` | Barrier Uniformity | `sync_threads()` or `block_sum()` reachable by `thread_a` while skipped by `thread_b` | Hoist barriers out of thread-dependent `if` or non-uniform `for` loops |
 | `Z1402` | Shared Race | Distinct threads `thread_a != thread_b` may conflict on the same `shared` element without an intervening barrier | Insert `sync_threads()` between shared writes and cross-thread reads (including loop back-edges) |
 | `Z1501` | Contract SAT | `requires(...)` predicates are mutually contradictory | Fix impossible preconditions so the launch contract is satisfiable |

@@ -54,7 +54,7 @@ def test_verify_valid_kernels_across_all_targets() -> None:
         res = verify_module(mod, targets)
         assert res["passed"] is True, json.dumps([r["diagnostics"] for r in res["reports"]], indent=2)
         by_target = {r["target"]: r for r in res["reports"]}
-        assert set(by_target.keys()) == {"cuda:sm90", "cuda:sm100", "hip:gfx942", "cpu:c11"}
+        assert set(by_target.keys()) == {"cuda:sm90", "cuda:sm100", "hip:gfx942", "metal:apple", "vulkan:spirv", "cpu:c11"}
         if path == ADD_RMS:
             # Verify subgroup-specific scratch accounting: 256/32*4 = 32B CUDA vs 256/64*4 = 16B MI300X
             assert by_target["cuda:sm90"]["resources"]["reduction_scratch_bytes"] == 32

@@ -1,0 +1,25 @@
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def softmax(
+    N: dim,
+    D: dim,
+    x: In[f32, N, D],
+    y: Out[f32, N, D],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % T == 0)
+    requires(bounded(x, 32.0))
+    r = bid(0)
+    t = tid(0)
+    local_max = x[r, t]
+    for b in range(T, D, T):
+        local_max = max(local_max, x[r, b + t])
+    m = block_max(local_max)
+    local_sum = 0.0
+    for b in range(0, D, T):
+        local_sum = local_sum + exp(min(x[r, b + t] - m, 0.0))
+    denom = block_sum(local_sum)
+    inv = 1.0 / denom
+    for b in range(0, D, T):
+        y[r, b + t] = exp(min(x[r, b + t] - m, 0.0)) * inv

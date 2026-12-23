@@ -1,0 +1,27 @@
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def rope(
+    N: dim,
+    HALF_D: dim,
+    x_even: In[f32, N, HALF_D],
+    x_odd: In[f32, N, HALF_D],
+    cos_t: In[f32, N, HALF_D],
+    sin_t: In[f32, N, HALF_D],
+    y_even: Out[f32, N, HALF_D],
+    y_odd: Out[f32, N, HALF_D],
+):
+    requires(N > 0 and HALF_D > 0 and HALF_D <= 8192)
+    requires(bounded(x_even, 1024.0) and bounded(x_odd, 1024.0))
+    requires(bounded(cos_t, 1.0) and bounded(sin_t, 1.0))
+    r = bid(0)
+    t = tid(0)
+    for b in range(0, HALF_D, T):
+        j = b + t
+        if j < HALF_D:
+            xe = x_even[r, j]
+            xo = x_odd[r, j]
+            c = cos_t[r, j]
+            s = sin_t[r, j]
+            y_even[r, j] = xe * c - xo * s
+            y_odd[r, j] = xe * s + xo * c

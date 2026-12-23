@@ -1,5 +1,14 @@
 {
-  "comments": { "lineComment": "#" },
-  "brackets": [["(", ")"], ["[", "]"]],
-  "autoClosingPairs": [["(", ")"], ["[", "]"]]
+  "comments": {
+    "lineComment": "#"
+  },
+  "brackets": [
+    ["(", ")"],
+    ["[", "]"]
+  ],
+  "autoClosingPairs": [
+    ["(", ")"],
+    ["[", "]"],
+    ["\"", "\""]
+  ]
 }

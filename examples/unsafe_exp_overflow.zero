@@ -1,0 +1,18 @@
+# Deliberate numerical overflow bug: unshifted `exp(x)` on logits bounded by 128.0 overflows f32 (> 88.0).
+# Run `zero check examples/unsafe_exp_overflow.zero` to see Zero reject it with Z1302.
+
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def unsafe_softmax_exp(N: dim, D: dim, x: In[f32, N, D], y: Out[f32, N, D]):
+    requires(N > 0 and D > 0 and D <= 1024)
+    requires(D % T == 0)
+    requires(bounded(x, 128.0))
+    r = bid(0)
+    t = tid(0)
+    s = 0.0
+    for b in range(0, D, T):
+        s = s + exp(x[r, b + t])
+    denom = block_sum(s)
+    for b in range(0, D, T):
+        y[r, b + t] = exp(x[r, b + t]) / denom

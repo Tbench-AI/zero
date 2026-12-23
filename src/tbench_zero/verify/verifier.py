@@ -11,16 +11,20 @@ from typing import Any
 from .. import ZERO_VERIFY_SCHEMA, __version__
 from ..diagnostics import Diagnostic, Span
 from ..ir import (
+    AbsExpr,
     AssignStmt,
     BidExpr,
     BinOp,
+    BlockMaxExpr,
     BlockSumExpr,
     BoolLit,
     BoundedExpr,
     CastF32,
     CeilDivExpr,
+    CosExpr,
     DimRef,
     Dot4Expr,
+    ExpExpr,
     Expr,
     FloatLit,
     ForStmt,
@@ -31,11 +35,15 @@ from ..ir import (
     IsFiniteExpr,
     KernelIR,
     Load4Expr,
+    LogExpr,
+    MaxExpr,
+    MinExpr,
     ModuleIR,
     ScalarParam,
     SelectExpr,
     SharedLoad,
     SharedStoreStmt,
+    SinExpr,
     SqrtExpr,
     Stmt,
     Store4Stmt,
@@ -146,13 +154,99 @@ def _split_and(expr: Expr) -> list[Expr]:
 def _stmt_contains_sync(st: Stmt) -> bool:
     if isinstance(st, SyncThreadsStmt):
         return True
-    if isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+    if isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
         return True
     if isinstance(st, ForStmt):
         return any(_stmt_contains_sync(b) for b in st.body)
     if isinstance(st, IfStmt):
         return any(_stmt_contains_sync(b) for b in st.then_body) or any(_stmt_contains_sync(b) for b in st.else_body)
     return False
+
+
+def _collect_assignments_to(stmts: tuple[Stmt, ...], name: str) -> list[Expr]:
+    out: list[Expr] = []
+    for st in stmts:
+        if isinstance(st, AssignStmt) and st.target == name:
+            out.append(st.value)
+        elif isinstance(st, ForStmt):
+            out.extend(_collect_assignments_to(st.body, name))
+        elif isinstance(st, IfStmt):
+            out.extend(_collect_assignments_to(st.then_body, name))
+            out.extend(_collect_assignments_to(st.else_body, name))
+    return out
+
+
+def _expr_references_var(expr: Expr, name: str) -> bool:
+    if isinstance(expr, VarRef):
+        return expr.name == name
+    if isinstance(expr, UnaryOp):
+        return _expr_references_var(expr.operand, name)
+    if isinstance(expr, (BinOp, Dot4Expr, MaxExpr, MinExpr)):
+        return _expr_references_var(expr.left, name) or _expr_references_var(expr.right, name)
+    if isinstance(expr, SelectExpr):
+        return (
+            _expr_references_var(expr.cond, name)
+            or _expr_references_var(expr.then_expr, name)
+            or _expr_references_var(expr.else_expr, name)
+        )
+    if isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr, BlockSumExpr, BlockMaxExpr)):
+        return _expr_references_var(expr.value, name)
+    if isinstance(expr, CeilDivExpr):
+        return _expr_references_var(expr.num, name) or _expr_references_var(expr.den, name)
+    if isinstance(expr, (GlobalLoad, Load4Expr, SharedLoad)):
+        return any(_expr_references_var(i, name) for i in expr.indices)
+    return False
+
+
+def _is_idempotent_extrema_update(stmts: tuple[Stmt, ...], name: str) -> bool:
+    rhs_list = _collect_assignments_to(stmts, name)
+    if not rhs_list:
+        return False
+    for rhs in rhs_list:
+        if isinstance(rhs, (MaxExpr, MinExpr)):
+            l_self = isinstance(rhs.left, VarRef) and rhs.left.name == name and not _expr_references_var(rhs.right, name)
+            r_self = isinstance(rhs.right, VarRef) and rhs.right.name == name and not _expr_references_var(rhs.left, name)
+            if l_self or r_self:
+                continue
+        return False
+    return True
+
+
+def _extract_additive_deltas(stmts: tuple[Stmt, ...], name: str) -> tuple[bool, bool, list[Expr]]:
+    """Return `(is_pure_additive, is_unconditional_top_level, delta_exprs)` for `name` in `stmts`."""
+    deltas: list[Expr] = []
+    unconditional = True
+    for st in stmts:
+        if isinstance(st, AssignStmt) and st.target == name:
+            if isinstance(st.value, BinOp) and st.value.op == "+":
+                l_self = isinstance(st.value.left, VarRef) and st.value.left.name == name and not _expr_references_var(st.value.right, name)
+                r_self = isinstance(st.value.right, VarRef) and st.value.right.name == name and not _expr_references_var(st.value.left, name)
+                if l_self:
+                    deltas.append(st.value.right)
+                    continue
+                if r_self:
+                    deltas.append(st.value.left)
+                    continue
+            return (False, False, [])
+        elif isinstance(st, ForStmt):
+            sub_add, _, sub_d = _extract_additive_deltas(st.body, name)
+            if _collect_assignments_to((st,), name):
+                unconditional = False
+                if not sub_add:
+                    return (False, False, [])
+                deltas.extend(sub_d)
+        elif isinstance(st, IfStmt):
+            if _collect_assignments_to((st,), name):
+                unconditional = False
+                t_add, _, t_d = _extract_additive_deltas(st.then_body, name)
+                e_add, _, e_d = _extract_additive_deltas(st.else_body, name)
+                if not (t_add or not _collect_assignments_to(st.then_body, name)):
+                    return (False, False, [])
+                if not (e_add or not _collect_assignments_to(st.else_body, name)):
+                    return (False, False, [])
+                deltas.extend(t_d)
+                deltas.extend(e_d)
+    return (len(deltas) > 0, unconditional and len(deltas) > 0, deltas)
 
 
 def _collect_assigned_names(stmts: tuple[Stmt, ...]) -> set[str]:
@@ -302,7 +396,7 @@ def _dim_z3(z3: Any, dim: DimRef, immutable_dims: dict[str, Any]) -> Any:
 
 
 def _expr_is_uniform(expr: Expr, uniform_vars: set[str]) -> bool:
-    if isinstance(expr, (IntLit, FloatLit, BoolLit, BidExpr, BlockSumExpr, IsFiniteExpr, BoundedExpr)):
+    if isinstance(expr, (IntLit, FloatLit, BoolLit, BidExpr, BlockSumExpr, BlockMaxExpr, IsFiniteExpr, BoundedExpr)):
         return True
     if isinstance(expr, TidExpr):
         return False
@@ -310,7 +404,7 @@ def _expr_is_uniform(expr: Expr, uniform_vars: set[str]) -> bool:
         return expr.name in uniform_vars
     if isinstance(expr, UnaryOp):
         return _expr_is_uniform(expr.operand, uniform_vars)
-    if isinstance(expr, BinOp):
+    if isinstance(expr, (BinOp, MaxExpr, MinExpr)):
         return _expr_is_uniform(expr.left, uniform_vars) and _expr_is_uniform(expr.right, uniform_vars)
     if isinstance(expr, SelectExpr):
         return (
@@ -318,7 +412,7 @@ def _expr_is_uniform(expr: Expr, uniform_vars: set[str]) -> bool:
             and _expr_is_uniform(expr.then_expr, uniform_vars)
             and _expr_is_uniform(expr.else_expr, uniform_vars)
         )
-    if isinstance(expr, (CastF32, SqrtExpr)):
+    if isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr)):
         return _expr_is_uniform(expr.value, uniform_vars)
     if isinstance(expr, CeilDivExpr):
         return _expr_is_uniform(expr.num, uniform_vars) and _expr_is_uniform(expr.den, uniform_vars)
@@ -639,7 +733,7 @@ def verify_kernel(
                 span=kernel.span,
             )
         )
-    if kernel.uses_block_sum:
+    if kernel.uses_block_reduce:
         w = target.subgroup_width
         if kernel.block_threads % w != 0 or (kernel.block_threads // w) > w:
             diagnostics.append(
@@ -647,8 +741,8 @@ def verify_kernel(
                     code="Z1104",
                     category="target",
                     message=(
-                        f"`block_sum` requires block threads ({kernel.block_threads}) to be a multiple of target `{target.id}` "
-                        f"subgroup width ({w}) with <= {w} subgroups."
+                        f"Workgroup reduction (`block_sum`/`block_max`) requires block threads ({kernel.block_threads}) "
+                        f"to be a multiple of target `{target.id}` subgroup width ({w}) with <= {w} subgroups."
                     ),
                     span=kernel.span,
                 )
@@ -701,7 +795,14 @@ def verify_kernel(
 
     # Pass B (Part 1): Static shared-memory budget check
     user_shared_bytes = sum(s.total_bytes for s in kernel.shared_allocs)
-    reduction_scratch_bytes = (kernel.block_threads // target.subgroup_width) * 4 if kernel.uses_block_sum else 0
+    if kernel.uses_block_reduce:
+        reduction_scratch_bytes = (
+            kernel.block_threads * 4
+            if target.backend == "vulkan"
+            else (kernel.block_threads // target.subgroup_width) * 4
+        )
+    else:
+        reduction_scratch_bytes = 0
     total_shared_bytes = user_shared_bytes + reduction_scratch_bytes
     if total_shared_bytes > target.static_shared_limit:
         shared_bounds_ok = False
@@ -741,7 +842,18 @@ def verify_kernel(
         except Exception:
             dim_upper_bounds[dname] = None
 
-    # Scalar f32 parameter intervals derived via Z3 Real queries
+    # Scalar f32 parameter intervals derived via Z3 Real queries + Optimize upper/lower bounds
+    def _z3_real_bound_to_float(val: Any) -> float | None:
+        try:
+            if z3.is_rational_value(val):
+                return float(val.numerator_as_long()) / float(val.denominator_as_long())
+            if hasattr(val, "as_decimal"):
+                txt = str(val.as_decimal(20)).rstrip("?")
+                return float(txt)
+        except Exception:
+            return None
+        return None
+
     f32_env_init: dict[str, _FloatBounds] = {}
     for pname, rvar in real_vars.items():
         st_pos, _, _ = check_unsat_or_witness(
@@ -753,24 +865,66 @@ def verify_kernel(
         )
         nonneg = st_nonneg == "unsat"
         is_fin = pname in finite_scalars
-        st_ub, _, _ = check_unsat_or_witness(
-            z3, base_constraints + [rvar > 1e6], tracked_base_ints, real_vars, timeout_ms=timeout_ms, obligation_name=f"{pname}_ub"
-        )
-        hi = _f32_up(1e6) if st_ub == "unsat" else float("inf")
-        if strictly_pos:
-            lo = _F32_MIN_SUBNORMAL
-            for thresh in (1e-6, 1e-12, 1e-30):
-                st_t, _, _ = check_unsat_or_witness(
+
+        hi = float("inf")
+        try:
+            opt_hi = z3.Optimize()
+            opt_hi.set("timeout", 600)
+            for c in base_constraints:
+                opt_hi.add(c)
+            h_u = opt_hi.maximize(rvar)
+            if opt_hi.check() == z3.sat:
+                uv = opt_hi.upper_values(h_u)
+                # upper_values returns (inf_coeff, finite_val, eps_coeff)
+                if str(uv[0]) == "0":
+                    fval = _z3_real_bound_to_float(uv[1])
+                    if fval is not None and math.isfinite(fval):
+                        hi = _f32_up(fval)
+        except Exception:
+            pass
+        if math.isinf(hi):
+            for ub_thresh in (0.125, 0.25, 0.5, 1.0, 2.0, 16.0, 1024.0, 1e6):
+                st_ub, _, _ = check_unsat_or_witness(
                     z3,
-                    base_constraints + [rvar < z3.RealVal(repr(thresh))],
+                    base_constraints + [rvar > z3.RealVal(repr(ub_thresh))],
                     tracked_base_ints,
                     real_vars,
                     timeout_ms=timeout_ms,
-                    obligation_name=f"{pname}_lb_{thresh:g}",
+                    obligation_name=f"{pname}_ub_{ub_thresh:g}",
                 )
-                if st_t == "unsat":
-                    lo = _f32_down(thresh)
+                if st_ub == "unsat":
+                    hi = _f32_up(ub_thresh)
                     break
+
+        if strictly_pos:
+            lo = _F32_MIN_SUBNORMAL
+            try:
+                opt_lo = z3.Optimize()
+                opt_lo.set("timeout", 600)
+                for c in base_constraints:
+                    opt_lo.add(c)
+                h_l = opt_lo.minimize(rvar)
+                if opt_lo.check() == z3.sat:
+                    lv = opt_lo.lower_values(h_l)
+                    if str(lv[0]) == "0":
+                        fval = _z3_real_bound_to_float(lv[1])
+                        if fval is not None and fval > 0.0:
+                            lo = _f32_down(fval)
+            except Exception:
+                pass
+            if lo <= _F32_MIN_SUBNORMAL:
+                for thresh in (1e-6, 1e-12, 1e-30):
+                    st_t, _, _ = check_unsat_or_witness(
+                        z3,
+                        base_constraints + [rvar < z3.RealVal(repr(thresh))],
+                        tracked_base_ints,
+                        real_vars,
+                        timeout_ms=timeout_ms,
+                        obligation_name=f"{pname}_lb_{thresh:g}",
+                    )
+                    if st_t == "unsat":
+                        lo = _f32_down(thresh)
+                        break
         else:
             lo = 0.0 if nonneg else float("-inf")
         f32_env_init[pname] = _FloatBounds(
@@ -784,6 +938,7 @@ def verify_kernel(
 
     loop_stack: list[tuple[str, Expr, Expr, int]] = []
     loop_counter = 0
+    shared_fbounds: dict[str, _FloatBounds] = {}
 
     def _eval_float_bounds(
         expr: Expr,
@@ -868,9 +1023,8 @@ def verify_kernel(
                 return _FloatBounds(lo=-lim, hi=lim, may_nan=False, may_inf=False, strictly_pos=False, may_zero=True)
             return _FloatBounds(lo=float("-inf"), hi=float("inf"), may_nan=True, may_inf=True, strictly_pos=False, may_zero=True)
         if isinstance(expr, SharedLoad):
-            if bounded_tensors and len(bounded_tensors) == sum(1 for t in tensors.values() if t.access == "In"):
-                lim = _f32_up(max(bounded_tensors.values()))
-                return _FloatBounds(lo=-lim, hi=lim, may_nan=False, may_inf=False, strictly_pos=False, may_zero=True)
+            if expr.array in shared_fbounds:
+                return shared_fbounds[expr.array]
             return _FloatBounds(lo=float("-inf"), hi=float("inf"), may_nan=True, may_inf=True, strictly_pos=False, may_zero=True)
         if isinstance(expr, SelectExpr):
             _check_float_subexprs(expr.cond, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
@@ -910,6 +1064,97 @@ def verify_kernel(
                 strictly_pos=vb.strictly_pos and (not ovf) and lo > 0.0,
                 may_zero=vb.may_zero or lo <= 0.0,
             )
+        if isinstance(expr, BlockMaxExpr):
+            vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            return _FloatBounds(
+                lo=vb.lo,
+                hi=vb.hi,
+                may_nan=vb.may_nan,
+                may_inf=vb.may_inf,
+                strictly_pos=vb.strictly_pos,
+                may_zero=vb.may_zero,
+            )
+        if isinstance(expr, ExpExpr):
+            vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            if vb.may_nan or vb.may_inf or vb.hi > 88.0:
+                numeric_ok = False
+                diagnostics.append(
+                    Diagnostic(
+                        code="Z1302",
+                        category="numerics",
+                        message="Argument to `exp(...)` may overflow IEEE-754 binary32 (`> 88.0`) or be NaN/Inf.",
+                        span=expr.span,
+                        details={"argument": format_expr(expr.value), "estimated_upper_bound": vb.hi},
+                        help="Shift logits by `block_max` and clamp with `min(x - m, 0.0)` or tighten `bounded(...)`.",
+                    )
+                )
+                return _FloatBounds(lo=0.0, hi=float("inf"), may_nan=vb.may_nan, may_inf=True, strictly_pos=False, may_zero=True)
+            lo = _f32_down(math.exp(max(vb.lo, -104.0))) if vb.lo > -104.0 else 0.0
+            hi = _f32_up(math.exp(vb.hi))
+            strict_p = (vb.lo >= -87.0) and (lo > 0.0) and math.isfinite(hi)
+            return _FloatBounds(
+                lo=lo,
+                hi=hi,
+                may_nan=False,
+                may_inf=math.isinf(hi),
+                strictly_pos=strict_p,
+                may_zero=not strict_p,
+            )
+        if isinstance(expr, LogExpr):
+            vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            if vb.may_nan or vb.may_zero or (not vb.strictly_pos) or vb.lo <= 0.0:
+                numeric_ok = False
+                diagnostics.append(
+                    Diagnostic(
+                        code="Z1302",
+                        category="numerics",
+                        message="Argument to `log(...)` may be <= 0.0 or NaN.",
+                        span=expr.span,
+                        details={"argument": format_expr(expr.value), "estimated_lower_bound": vb.lo},
+                        help="Prove the `log(...)` argument is strictly positive (e.g., `+ eps` with `requires(eps > 0.0)`).",
+                    )
+                )
+                return _FloatBounds(lo=float("-inf"), hi=float("inf"), may_nan=True, may_inf=True, strictly_pos=False, may_zero=True)
+            lo = _f32_down(math.log(vb.lo))
+            hi = _f32_up(math.log(vb.hi)) if math.isfinite(vb.hi) else float("inf")
+            return _FloatBounds(
+                lo=lo,
+                hi=hi,
+                may_nan=False,
+                may_inf=math.isinf(lo) or math.isinf(hi),
+                strictly_pos=lo > 0.0,
+                may_zero=lo <= 0.0 <= hi,
+            )
+        if isinstance(expr, (SinExpr, CosExpr)):
+            vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            if vb.may_nan or vb.may_inf:
+                return _FloatBounds(lo=-1.0, hi=1.0, may_nan=True, may_inf=False, strictly_pos=False, may_zero=True)
+            return _FloatBounds(lo=-1.0, hi=1.0, may_nan=False, may_inf=False, strictly_pos=False, may_zero=True)
+        if isinstance(expr, AbsExpr):
+            vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            if vb.may_nan or vb.may_inf:
+                return _FloatBounds(lo=0.0, hi=float("inf"), may_nan=vb.may_nan, may_inf=vb.may_inf, strictly_pos=False, may_zero=True)
+            lo = 0.0 if (vb.lo <= 0.0 <= vb.hi) else min(abs(vb.lo), abs(vb.hi))
+            hi = max(abs(vb.lo), abs(vb.hi))
+            return _FloatBounds(lo=lo, hi=hi, may_nan=False, may_inf=False, strictly_pos=lo > 0.0, may_zero=lo <= 0.0)
+        if isinstance(expr, MaxExpr):
+            lb = _eval_float_bounds(expr.left, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            rb = _eval_float_bounds(expr.right, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            lo = max(lb.lo, rb.lo)
+            hi = max(lb.hi, rb.hi)
+            may_nan = lb.may_nan or rb.may_nan
+            may_inf = lb.may_inf or rb.may_inf or math.isinf(lo) or math.isinf(hi)
+            strict_p = (not may_nan) and (lo > 0.0) and (not may_inf)
+            return _FloatBounds(lo=lo, hi=hi, may_nan=may_nan, may_inf=may_inf, strictly_pos=strict_p, may_zero=not strict_p)
+        if isinstance(expr, MinExpr):
+            lb = _eval_float_bounds(expr.left, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            rb = _eval_float_bounds(expr.right, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+            lo = min(lb.lo, rb.lo)
+            hi = min(lb.hi, rb.hi)
+            may_nan = lb.may_nan or rb.may_nan
+            may_inf = lb.may_inf or rb.may_inf or math.isinf(lo) or math.isinf(hi)
+            strict_p = (not may_nan) and (lo > 0.0) and (not may_inf)
+            return _FloatBounds(lo=lo, hi=hi, may_nan=may_nan, may_inf=may_inf, strictly_pos=strict_p, may_zero=not strict_p)
         if isinstance(expr, SqrtExpr):
             vb = _eval_float_bounds(expr.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
             if vb.may_nan or vb.lo < 0.0:
@@ -1080,7 +1325,14 @@ def verify_kernel(
                     fenv[st.target] = _eval_float_bounds(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
                 else:
                     _check_float_subexprs(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
-            elif isinstance(st, (SharedStoreStmt, GlobalStoreStmt, Store4Stmt)):
+            elif isinstance(st, SharedStoreStmt):
+                _check_float_subexprs(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+                sv_fb = _eval_float_bounds(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+                if st.array in shared_fbounds:
+                    shared_fbounds[st.array] = _join_float_bounds(shared_fbounds[st.array], sv_fb)
+                else:
+                    shared_fbounds[st.array] = sv_fb
+            elif isinstance(st, (GlobalStoreStmt, Store4Stmt)):
                 _check_float_subexprs(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
             elif isinstance(st, IfStmt):
                 _check_float_subexprs(st.cond, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
@@ -1549,6 +1801,20 @@ def verify_kernel(
                 phase_accesses,
                 fenv,
             )
+        elif isinstance(expr, BlockMaxExpr):
+            _check_barrier_uniformity(expr.span, non_uniform_conds, non_uniform_loops, cur_assign_map, "block_max")
+            _walk_expr(
+                expr.value,
+                path_z3,
+                path_exprs,
+                non_uniform_conds,
+                non_uniform_loops,
+                tracked_ints,
+                cur_int_env,
+                cur_assign_map,
+                phase_accesses,
+                fenv,
+            )
         elif isinstance(expr, SelectExpr):
             _check_int_expr_safety(expr.cond, path_z3, tracked_ints, cur_int_env)
             _walk_expr(
@@ -1649,7 +1915,7 @@ def verify_kernel(
                 phase_accesses,
                 fenv,
             )
-        elif isinstance(expr, Dot4Expr):
+        elif isinstance(expr, (Dot4Expr, MaxExpr, MinExpr)):
             _walk_expr(
                 expr.left,
                 path_z3,
@@ -1674,7 +1940,7 @@ def verify_kernel(
                 phase_accesses,
                 fenv,
             )
-        elif isinstance(expr, (CastF32, SqrtExpr)):
+        elif isinstance(expr, (CastF32, SqrtExpr, ExpExpr, LogExpr, SinExpr, CosExpr, AbsExpr)):
             if isinstance(expr, CastF32) and expr.value.ty in ("dim", "i32", "i64"):
                 _check_int_expr_safety(expr.value, path_z3, tracked_ints, cur_int_env)
             _walk_expr(
@@ -1708,8 +1974,9 @@ def verify_kernel(
 
         for st in stmts:
             if isinstance(st, AssignStmt):
-                if isinstance(st.value, BlockSumExpr):
-                    _check_barrier_uniformity(st.value.span, non_uniform_conds, non_uniform_loops, cur_assign_map, "block_sum")
+                if isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
+                    red_label = "block_sum" if isinstance(st.value, BlockSumExpr) else "block_max"
+                    _check_barrier_uniformity(st.value.span, non_uniform_conds, non_uniform_loops, cur_assign_map, red_label)
                     _walk_expr(
                         st.value.value,
                         path_z3,
@@ -1722,7 +1989,7 @@ def verify_kernel(
                         current_phase,
                         fenv,
                     )
-                    _check_phase_races(current_phase, label="before_block_sum")
+                    _check_phase_races(current_phase, label=f"before_{red_label}")
                     current_phase = []
                 else:
                     _walk_expr(
@@ -1771,6 +2038,11 @@ def verify_kernel(
                     fenv,
                 )
                 _check_float_subexprs(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+                sv_fb = _eval_float_bounds(st.value, fenv, path_z3=path_z3, cur_int_env=cur_int_env)
+                if st.array in shared_fbounds:
+                    shared_fbounds[st.array] = _join_float_bounds(shared_fbounds[st.array], sv_fb)
+                else:
+                    shared_fbounds[st.array] = sv_fb
                 _check_shared_access(st.array, st.indices, st.span, path_z3, tracked_ints, cur_int_env)
                 current_phase.append(
                     _SharedAccess(
@@ -1922,31 +2194,95 @@ def verify_kernel(
                 except Exception:
                     max_iters = None
 
+                # Check if loop is guaranteed non-empty (stop <= start is UNSAT)
+                st_nonempty, _, _ = check_unsat_or_witness(
+                    z3,
+                    base_constraints + path_z3 + [stop_z3 <= start_z3],
+                    tracked_ints,
+                    real_vars,
+                    timeout_ms=timeout_ms,
+                    obligation_name=_next_q(f"loop_nonempty_{st.var}"),
+                )
+                loop_always_runs = st_nonempty == "unsat"
+
                 # Widen modified outer float variables and run 2nd-pass fixed-point float verification over loop body
                 widened_any = False
                 for k_var in list(pre_fenv.keys()):
                     if k_var in assigned_in_loop and k_var in body_fenv and body_fenv[k_var] != pre_fenv[k_var]:
+                        pre_fb = pre_fenv[k_var]
                         post_fb = body_fenv[k_var]
-                        if max_iters is not None:
-                            lo = _f32_down(post_fb.lo * max_iters) if post_fb.lo < 0 else min(pre_fenv[k_var].lo, post_fb.lo)
-                            hi = _f32_up(post_fb.hi * max_iters) if math.isfinite(post_fb.hi) else float("inf")
-                            ovf = math.isinf(lo) or math.isinf(hi) or not post_fb.is_finite()
-                        else:
-                            lo = float("-inf") if post_fb.lo < 0 else min(pre_fenv[k_var].lo, post_fb.lo)
-                            hi = float("inf")
-                            ovf = True
+                        if _is_idempotent_extrema_update(st.body, k_var):
+                            joined = _join_float_bounds(pre_fb, post_fb)
+                            if joined != pre_fb:
+                                widened_any = True
+                            fenv[k_var] = joined
+                            continue
+
+                        is_add, is_uncond, delta_exprs = _extract_additive_deltas(st.body, k_var)
+                        if is_add and max_iters is not None and pre_fb.is_finite():
+                            delta_fbs = [
+                                _eval_float_bounds(
+                                    de, body_fenv, path_z3=path_z3 + loop_constraints, cur_int_env=body_int_env
+                                )
+                                for de in delta_exprs
+                            ]
+                            if all(df.is_finite() for df in delta_fbs):
+                                if is_uncond:
+                                    step_lo = _f32_down(sum(df.lo for df in delta_fbs))
+                                    step_hi = _f32_up(sum(df.hi for df in delta_fbs))
+                                else:
+                                    step_lo = _f32_down(sum(min(0.0, df.lo) for df in delta_fbs))
+                                    step_hi = _f32_up(sum(max(0.0, df.hi) for df in delta_fbs))
+
+                                if loop_always_runs and is_uncond and step_lo > 0.0 and pre_fb.lo >= 0.0:
+                                    lo = _f32_down(pre_fb.lo + step_lo)
+                                elif step_lo < 0.0:
+                                    lo = _f32_down(pre_fb.lo + step_lo * max_iters)
+                                else:
+                                    lo = pre_fb.lo
+
+                                if step_hi > 0.0:
+                                    hi = _f32_up(pre_fb.hi + step_hi * max_iters)
+                                elif loop_always_runs and is_uncond and step_hi < 0.0:
+                                    hi = _f32_up(pre_fb.hi + step_hi)
+                                else:
+                                    hi = pre_fb.hi
+
+                                ovf = math.isinf(lo) or math.isinf(hi) or any(not df.is_finite() for df in delta_fbs)
+                                pos_accum_ok = (
+                                    loop_always_runs
+                                    and is_uncond
+                                    and pre_fb.lo >= 0.0
+                                    and step_lo > 0.0
+                                    and (not ovf)
+                                    and lo > 0.0
+                                )
+                                widened = _FloatBounds(
+                                    lo=lo,
+                                    hi=hi,
+                                    may_nan=pre_fb.may_nan or any(df.may_nan for df in delta_fbs),
+                                    may_inf=ovf,
+                                    strictly_pos=pos_accum_ok,
+                                    may_zero=not pos_accum_ok,
+                                )
+                                joined = widened if pos_accum_ok else _join_float_bounds(pre_fb, widened)
+                                if joined != pre_fb:
+                                    widened_any = True
+                                fenv[k_var] = joined
+                                continue
+
+                        # General non-additive / unbounded loop mutation: soundly widen to [-inf, +inf]
                         widened = _FloatBounds(
-                            lo=lo,
-                            hi=hi,
-                            may_nan=post_fb.may_nan or pre_fenv[k_var].may_nan,
-                            may_inf=ovf,
+                            lo=float("-inf"),
+                            hi=float("inf"),
+                            may_nan=post_fb.may_nan or pre_fb.may_nan,
+                            may_inf=True,
                             strictly_pos=False,
                             may_zero=True,
                         )
-                        joined = _join_float_bounds(pre_fenv[k_var], widened)
-                        if joined != pre_fenv[k_var]:
+                        if widened != pre_fb:
                             widened_any = True
-                        fenv[k_var] = joined
+                        fenv[k_var] = widened
 
                 if widened_any:
                     _recheck_float_stmts(

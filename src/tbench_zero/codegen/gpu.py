@@ -6,16 +6,20 @@ from typing import Any
 
 from .. import ZERO_ABI_SCHEMA, __version__
 from ..ir import (
+    AbsExpr,
     AssignStmt,
     BidExpr,
     BinOp,
+    BlockMaxExpr,
     BlockSumExpr,
     BoolLit,
     BoundedExpr,
     CastF32,
     CeilDivExpr,
+    CosExpr,
     DimRef,
     Dot4Expr,
+    ExpExpr,
     Expr,
     FloatLit,
     ForStmt,
@@ -26,10 +30,14 @@ from ..ir import (
     IsFiniteExpr,
     KernelIR,
     Load4Expr,
+    LogExpr,
+    MaxExpr,
+    MinExpr,
     ScalarParam,
     SelectExpr,
     SharedLoad,
     SharedStoreStmt,
+    SinExpr,
     SqrtExpr,
     Stmt,
     Store4Stmt,
@@ -57,6 +65,10 @@ def _c_type(ty: str) -> str:
         "bool": "bool",
         "vec4_f32": "zero_f32x4",
     }[ty]
+
+
+def _tensor_c_elem(dtype: str) -> str:
+    return "float" if dtype == "f32" else "uint16_t"
 
 
 def _dim_c(d: DimRef) -> str:
@@ -107,6 +119,20 @@ class _GpuEmitter:
             return f"((float)({self.expr(e.value)}))"
         if isinstance(e, SqrtExpr):
             return f"sqrtf({self.expr(e.value)})"
+        if isinstance(e, ExpExpr):
+            return f"expf({self.expr(e.value)})"
+        if isinstance(e, LogExpr):
+            return f"logf({self.expr(e.value)})"
+        if isinstance(e, SinExpr):
+            return f"sinf({self.expr(e.value)})"
+        if isinstance(e, CosExpr):
+            return f"cosf({self.expr(e.value)})"
+        if isinstance(e, AbsExpr):
+            return f"fabsf({self.expr(e.value)})"
+        if isinstance(e, MaxExpr):
+            return f"fmaxf({self.expr(e.left)}, {self.expr(e.right)})"
+        if isinstance(e, MinExpr):
+            return f"fminf({self.expr(e.left)}, {self.expr(e.right)})"
         if isinstance(e, UnaryOp):
             op = "!" if e.op == "not" else "-"
             return f"({op}({self.expr(e.operand)}))"
@@ -135,18 +161,29 @@ class _GpuEmitter:
         if isinstance(e, GlobalLoad):
             tp = self.tensors[e.tensor]
             off = _linear_offset_c(tp, [self.expr(i) for i in e.indices])
-            return f"{e.tensor}[{off}]"
+            raw = f"{e.tensor}[{off}]"
+            if tp.dtype == "bf16":
+                return f"zero_bf16_to_f32({raw})"
+            if tp.dtype == "fp16":
+                return f"zero_fp16_to_f32({raw})"
+            return raw
         if isinstance(e, SharedLoad):
             idx = "".join(f"[{self.expr(i)}]" for i in e.indices)
             return f"{e.array}{idx}"
         if isinstance(e, Load4Expr):
             tp = self.tensors[e.tensor]
             off = _linear_offset_c(tp, [self.expr(i) for i in e.indices])
+            if tp.dtype == "bf16":
+                return f"zero_load4_bf16({e.tensor} + {off})"
+            if tp.dtype == "fp16":
+                return f"zero_load4_fp16({e.tensor} + {off})"
             return f"zero_load4({e.tensor} + {off})"
         if isinstance(e, Dot4Expr):
             return f"zero_dot4({self.expr(e.left)}, {self.expr(e.right)})"
         if isinstance(e, BlockSumExpr):
             return f"zero_block_sum<{self.k.block_threads}, {self.t.subgroup_width}>({self.expr(e.value)}, _zero_reduce_scratch)"
+        if isinstance(e, BlockMaxExpr):
+            return f"zero_block_max<{self.k.block_threads}, {self.t.subgroup_width}>({self.expr(e.value)}, _zero_reduce_scratch)"
         raise ValueError(f"Unsupported GPU expression: {e}")
 
     def emit_stmts(self, stmts: tuple[Stmt, ...], indent: str) -> list[str]:
@@ -163,11 +200,22 @@ class _GpuEmitter:
             elif isinstance(st, GlobalStoreStmt):
                 tp = self.tensors[st.tensor]
                 off = _linear_offset_c(tp, [self.expr(i) for i in st.indices])
-                out.append(f"{indent}{st.tensor}[{off}] = {self.expr(st.value)};")
+                rhs = self.expr(st.value)
+                if tp.dtype == "bf16":
+                    rhs = f"zero_f32_to_bf16({rhs})"
+                elif tp.dtype == "fp16":
+                    rhs = f"zero_f32_to_fp16({rhs})"
+                out.append(f"{indent}{st.tensor}[{off}] = {rhs};")
             elif isinstance(st, Store4Stmt):
                 tp = self.tensors[st.tensor]
                 off = _linear_offset_c(tp, [self.expr(i) for i in st.indices])
-                out.append(f"{indent}zero_store4({st.tensor} + {off}, {self.expr(st.value)});")
+                rhs = self.expr(st.value)
+                if tp.dtype == "bf16":
+                    out.append(f"{indent}zero_store4_bf16({st.tensor} + {off}, {rhs});")
+                elif tp.dtype == "fp16":
+                    out.append(f"{indent}zero_store4_fp16({st.tensor} + {off}, {rhs});")
+                else:
+                    out.append(f"{indent}zero_store4({st.tensor} + {off}, {rhs});")
             elif isinstance(st, SyncThreadsStmt):
                 out.append(f"{indent}__syncthreads();")
             elif isinstance(st, ForStmt):
@@ -195,10 +243,85 @@ def _param_sig(k: KernelIR, *, with_restrict: bool = True) -> str:
         if isinstance(p, TensorParam):
             qual = "const " if p.access == "In" else ""
             restr = " __restrict__" if with_restrict else ""
-            parts.append(f"{qual}float*{restr} {p.name}")
+            parts.append(f"{qual}{_tensor_c_elem(p.dtype)}*{restr} {p.name}")
         elif isinstance(p, ScalarParam):
             parts.append(f"{_c_type(p.dtype)} {p.name}")
     return ", ".join(parts)
+
+
+_BF16_FP16_DEVICE_HELPERS: list[str] = [
+    "__device__ __forceinline__ float zero_bf16_to_f32(uint16_t h) {",
+    "    uint32_t u = static_cast<uint32_t>(h) << 16;",
+    "    float f;",
+    "    memcpy(&f, &u, sizeof(float));",
+    "    return f;",
+    "}",
+    "__device__ __forceinline__ uint16_t zero_f32_to_bf16(float f) {",
+    "    uint32_t u;",
+    "    memcpy(&u, &f, sizeof(uint32_t));",
+    "    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);",
+    "    uint32_t bias = 0x7fffu + ((u >> 16) & 1u);",
+    "    return static_cast<uint16_t>((u + bias) >> 16);",
+    "}",
+    "__device__ __forceinline__ float zero_fp16_to_f32(uint16_t h) {",
+    "    uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;",
+    "    uint32_t exp = (h >> 10) & 0x1fu;",
+    "    uint32_t mant = h & 0x03ffu;",
+    "    uint32_t u = 0u;",
+    "    if (exp == 0u) {",
+    "        if (mant != 0u) {",
+    "            exp = 127u - 14u;",
+    "            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp -= 1u; }",
+    "            mant &= 0x03ffu;",
+    "            u = sign | (exp << 23) | (mant << 13);",
+    "        } else {",
+    "            u = sign;",
+    "        }",
+    "    } else if (exp == 31u) {",
+    "        u = sign | 0x7f800000u | (mant << 13);",
+    "    } else {",
+    "        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);",
+    "    }",
+    "    float f;",
+    "    memcpy(&f, &u, sizeof(float));",
+    "    return f;",
+    "}",
+    "__device__ __forceinline__ uint16_t zero_f32_to_fp16(float f) {",
+    "    uint32_t u;",
+    "    memcpy(&u, &f, sizeof(uint32_t));",
+    "    uint32_t sign = (u >> 16) & 0x8000u;",
+    "    uint32_t exp = (u >> 23) & 0xffu;",
+    "    uint32_t mant = u & 0x007fffffu;",
+    "    if (exp == 255u) return static_cast<uint16_t>(sign | 0x7c00u | (mant ? 0x0200u : 0u));",
+    "    int32_t e = static_cast<int32_t>(exp) - 127 + 15;",
+    "    if (e >= 31) return static_cast<uint16_t>(sign | 0x7c00u);",
+    "    if (e <= 0) {",
+    "        if (e < -10) return static_cast<uint16_t>(sign);",
+    "        mant = (mant | 0x00800000u) >> (14 - e);",
+    "        return static_cast<uint16_t>(sign | ((mant + 1u) >> 1));",
+    "    }",
+    "    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | ((mant + 0x1000u) >> 13));",
+    "}",
+    "__device__ __forceinline__ zero_f32x4 zero_load4_bf16(const uint16_t* p) {",
+    "    uint16_t raw[4];",
+    "    memcpy(raw, p, sizeof(raw));",
+    "    return {zero_bf16_to_f32(raw[0]), zero_bf16_to_f32(raw[1]), zero_bf16_to_f32(raw[2]), zero_bf16_to_f32(raw[3])};",
+    "}",
+    "__device__ __forceinline__ void zero_store4_bf16(uint16_t* p, zero_f32x4 v) {",
+    "    uint16_t raw[4] = {zero_f32_to_bf16(v.x), zero_f32_to_bf16(v.y), zero_f32_to_bf16(v.z), zero_f32_to_bf16(v.w)};",
+    "    memcpy(p, raw, sizeof(raw));",
+    "}",
+    "__device__ __forceinline__ zero_f32x4 zero_load4_fp16(const uint16_t* p) {",
+    "    uint16_t raw[4];",
+    "    memcpy(raw, p, sizeof(raw));",
+    "    return {zero_fp16_to_f32(raw[0]), zero_fp16_to_f32(raw[1]), zero_fp16_to_f32(raw[2]), zero_fp16_to_f32(raw[3])};",
+    "}",
+    "__device__ __forceinline__ void zero_store4_fp16(uint16_t* p, zero_f32x4 v) {",
+    "    uint16_t raw[4] = {zero_f32_to_fp16(v.x), zero_f32_to_fp16(v.y), zero_f32_to_fp16(v.z), zero_f32_to_fp16(v.w)};",
+    "    memcpy(p, raw, sizeof(raw));",
+    "}",
+    "",
+]
 
 
 def emit_gpu_source(
@@ -281,6 +404,9 @@ def emit_gpu_source(
         "",
     ]
 
+    if kernel.uses_dtype("bf16") or kernel.uses_dtype("fp16"):
+        lines.extend(_BF16_FP16_DEVICE_HELPERS)
+
     if kernel.uses_block_sum:
         if is_cuda:
             lines.extend(
@@ -337,12 +463,68 @@ def emit_gpu_source(
             ]
         )
 
+    if kernel.uses_block_max:
+        if is_cuda:
+            lines.extend(
+                [
+                    "__device__ __forceinline__ float zero_subgroup_max(float v) {",
+                    "    #pragma unroll",
+                    "    for (int delta = 16; delta > 0; delta >>= 1) {",
+                    "        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, delta, 32));",
+                    "    }",
+                    "    return v;",
+                    "}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "__device__ __forceinline__ float zero_subgroup_max(float v) {",
+                    "    #pragma unroll",
+                    "    for (int delta = 32; delta > 0; delta >>= 1) {",
+                    "        v = fmaxf(v, __shfl_down(v, delta, 64));",
+                    "    }",
+                    "    return v;",
+                    "}",
+                ]
+            )
+        lines.extend(
+            [
+                "",
+                "template<int BLOCK, int W>",
+                "__device__ __forceinline__ float zero_block_max(float v, float* scratch) {",
+                "    static_assert(BLOCK % W == 0, \"BLOCK must be a multiple of subgroup width W\");",
+                "    static_assert(BLOCK / W <= W, \"BLOCK / W must fit in one subgroup\");",
+                "    const int t = (int)(threadIdx.y * blockDim.x + threadIdx.x);",
+                "    const int lane = t % W;",
+                "    const int subgroup = t / W;",
+                "    v = zero_subgroup_max(v);",
+                "    if (lane == 0) {",
+                "        scratch[subgroup] = v;",
+                "    }",
+                "    __syncthreads();",
+                "    if (subgroup == 0) {",
+                "        float x = (lane < (BLOCK / W)) ? scratch[lane] : -3.402823466e+38f;",
+                "        x = zero_subgroup_max(x);",
+                "        if (lane == 0) {",
+                "            scratch[0] = x;",
+                "        }",
+                "    }",
+                "    __syncthreads();",
+                "    const float result = scratch[0];",
+                "    __syncthreads();",
+                "    return result;",
+                "}",
+                "",
+            ]
+        )
+
     em = _GpuEmitter(kernel, target)
     lines.append(f'extern "C" __global__ void zero_{kernel.name}({_param_sig(kernel, with_restrict=True)}) {{')
     for sh in kernel.shared_allocs:
         dims = "".join(f"[{d}]" for d in sh.shape)
         lines.append(f"    __shared__ float {sh.name}{dims};")
-    if kernel.uses_block_sum:
+    if kernel.uses_block_reduce:
         lines.append(f"    __shared__ float _zero_reduce_scratch[{kernel.block_threads // w}];")
     lines.extend(em.emit_stmts(kernel.body, "    "))
     lines.append("}")
@@ -357,9 +539,9 @@ def emit_gpu_source(
             lines.append(f"    if ({p.name} < -2147483648LL || {p.name} > 2147483647LL) return 4;")
         if isinstance(p, TensorParam):
             lines.append(f"    if ({p.name} == nullptr) return 1;")
-            # Check 16-byte alignment when alignment launch guard applies
             if (verify_report or {}).get("obligations", {}).get("alignment") == "PROVED_WITH_LAUNCH_GUARDS":
-                lines.append(f"    if ((((uintptr_t){p.name}) & 15u) != 0u) return 2;")
+                mask = p.vec4_align_bytes - 1
+                lines.append(f"    if ((((uintptr_t){p.name}) & {mask}u) != 0u) return 2;")
     for req in kernel.requires:
         for atom in _split_and(req):
             if isinstance(atom, BoundedExpr):
@@ -370,7 +552,7 @@ def emit_gpu_source(
                 lines.append(f"    if (!({em.expr(atom)})) return 4;")
     tensor_params = [p for p in kernel.params if isinstance(p, TensorParam)]
     for tp in tensor_params:
-        size_expr = " * ".join([_dim_c(d) for d in tp.shape] + ["4ULL"])
+        size_expr = " * ".join([_dim_c(d) for d in tp.shape] + [f"{tp.elem_bytes}ULL"])
         lines.append(f"    const uint64_t _bytes_{tp.name} = {size_expr};")
     out_tensors = [p for p in tensor_params if p.access == "Out"]
     in_tensors = [p for p in tensor_params if p.access == "In"]
@@ -393,7 +575,6 @@ def emit_gpu_source(
     lines.append("}")
     lines.append("")
 
-    # Host launcher helper
     bx = kernel.block[0]
     by = kernel.block[1] if len(kernel.block) > 1 else 1
     stream_ty = "cudaStream_t" if is_cuda else "hipStream_t"
@@ -431,6 +612,7 @@ def emit_abi_manifest(kernel: KernelIR, targets: list[TargetSpec]) -> dict[str, 
                     "kind": "tensor",
                     "access": p.access,
                     "dtype": p.dtype,
+                    "elem_bytes": p.elem_bytes,
                     "shape": [d.format() for d in p.shape],
                 }
                 if isinstance(p, TensorParam)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tbench-zero"
-version = "0.1.0"
-description = "Formally verified portable GPU kernel language compiling to NVIDIA CUDA, AMD ROCm HIP, and portable CPU C11."
+version = "0.2.0"
+description = "Formally verified multi-vendor GPU kernel language compiling to NVIDIA CUDA, AMD ROCm HIP, Apple Metal, Vulkan SPIR-V, and CPU C11."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -16,6 +16,9 @@ keywords = [
   "cuda",
   "rocm",
   "hip",
+  "metal",
+  "vulkan",
+  "spirv",
   "formal-verification",
   "z3",
   "compiler",

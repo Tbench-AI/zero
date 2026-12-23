@@ -10,16 +10,20 @@ from pathlib import Path
 
 from .diagnostics import Diagnostic, Span, ZeroError
 from .ir import (
+    AbsExpr,
     AssignStmt,
     BidExpr,
     BinOp,
+    BlockMaxExpr,
     BlockSumExpr,
     BoolLit,
     BoundedExpr,
     CastF32,
     CeilDivExpr,
+    CosExpr,
     DimRef,
     Dot4Expr,
+    ExpExpr,
     Expr,
     FloatLit,
     ForStmt,
@@ -30,6 +34,9 @@ from .ir import (
     IsFiniteExpr,
     KernelIR,
     Load4Expr,
+    LogExpr,
+    MaxExpr,
+    MinExpr,
     ModuleIR,
     Param,
     ScalarParam,
@@ -38,10 +45,12 @@ from .ir import (
     SharedAlloc,
     SharedLoad,
     SharedStoreStmt,
+    SinExpr,
     SqrtExpr,
     Stmt,
     Store4Stmt,
     SyncThreadsStmt,
+    TensorDtype,
     TensorParam,
     TidExpr,
     UnaryOp,
@@ -124,6 +133,7 @@ class _KernelLowerer:
         self.tensors: dict[str, TensorParam] = {}
         self.shared: dict[str, SharedAlloc] = {}
         self.uses_block_sum: bool = False
+        self.uses_block_max: bool = False
         self.grid_rank: int = 1
         self.block_rank: int = 1
 
@@ -154,13 +164,14 @@ class _KernelLowerer:
                     self.filename,
                 )
             dtype_node = elts[0]
-            if not (isinstance(dtype_node, ast.Name) and dtype_node.id == "f32"):
+            if not (isinstance(dtype_node, ast.Name) and dtype_node.id in ("f32", "bf16", "fp16")):
                 raise _err(
                     "Z0012",
-                    "Zero v0.1 supports `f32` tensors (`In[f32, ...]` / `Out[f32, ...]`).",
+                    "Zero supports `f32`, `bf16`, and `fp16` tensor storage (`In[f32|bf16|fp16, ...]` / `Out[f32|bf16|fp16, ...]`).",
                     dtype_node,
                     self.filename,
                 )
+            tensor_dtype: TensorDtype = dtype_node.id  # type: ignore[assignment]
             shape_refs: list[DimRef] = []
             for d_node in elts[1:]:
                 if isinstance(d_node, ast.Name):
@@ -188,7 +199,7 @@ class _KernelLowerer:
             tp = TensorParam(
                 name=arg.arg,
                 access=access,
-                dtype="f32",
+                dtype=tensor_dtype,
                 shape=tuple(shape_refs),
                 span=self._sp(arg),
             )
@@ -197,7 +208,7 @@ class _KernelLowerer:
 
         raise _err("Z0011", f"Unsupported type annotation on parameter `{arg.arg}`.", ann, self.filename)
 
-    def _lower_expr(self, node: ast.AST, *, in_requires: bool = False) -> Expr:
+    def _lower_expr(self, node: ast.AST, *, in_requires: bool = False, allow_block_reduce: bool = False) -> Expr:
         sp = self._sp(node)
 
         if isinstance(node, ast.Constant):
@@ -398,6 +409,24 @@ class _KernelLowerer:
                     raise _err("Z0031", f"`sqrt` requires `f32`, got `{v.ty}`.", node, self.filename)
                 return SqrtExpr(ty="f32", span=sp, value=v)
 
+            if fn in ("exp", "log", "sin", "cos", "abs"):
+                if len(args) != 1:
+                    raise _err("Z0031", f"`{fn}(x)` requires 1 `f32` argument.", node, self.filename)
+                v = self._lower_expr(args[0], in_requires=in_requires)
+                if v.ty != "f32":
+                    raise _err("Z0031", f"`{fn}` requires `f32`, got `{v.ty}`.", node, self.filename)
+                cls = {"exp": ExpExpr, "log": LogExpr, "sin": SinExpr, "cos": CosExpr, "abs": AbsExpr}[fn]
+                return cls(ty="f32", span=sp, value=v)
+
+            if fn in ("max", "min"):
+                if len(args) != 2:
+                    raise _err("Z0031", f"`{fn}(a, b)` requires 2 `f32` arguments.", node, self.filename)
+                a = self._lower_expr(args[0], in_requires=in_requires)
+                b = self._lower_expr(args[1], in_requires=in_requires)
+                if a.ty != "f32" or b.ty != "f32":
+                    raise _err("Z0031", f"`{fn}` requires two `f32` values, got `{a.ty}` and `{b.ty}`.", node, self.filename)
+                return MaxExpr(ty="f32", span=sp, left=a, right=b) if fn == "max" else MinExpr(ty="f32", span=sp, left=a, right=b)
+
             if fn == "isfinite":
                 if not in_requires or len(args) != 1:
                     raise _err("Z0031", "`isfinite(x)` is permitted inside `requires(...)` with 1 `f32` argument.", node, self.filename)
@@ -442,6 +471,14 @@ class _KernelLowerer:
                 return Dot4Expr(ty="f32", span=sp, left=a, right=b)
 
             if fn == "block_sum":
+                if not allow_block_reduce:
+                    raise _err(
+                        "Z0032",
+                        "`block_sum(...)` must be assigned directly to a local variable (e.g., `s = block_sum(v)`).",
+                        node,
+                        self.filename,
+                        help_text="Assign `block_sum(v)` to a variable first instead of nesting it inside another expression.",
+                    )
                 if len(args) != 1:
                     raise _err("Z0032", "`block_sum(x)` requires 1 `f32` argument.", node, self.filename)
                 v = self._lower_expr(args[0])
@@ -449,6 +486,23 @@ class _KernelLowerer:
                     raise _err("Z0032", f"`block_sum` requires `f32`, got `{v.ty}`.", node, self.filename)
                 self.uses_block_sum = True
                 return BlockSumExpr(ty="f32", span=sp, value=v)
+
+            if fn == "block_max":
+                if not allow_block_reduce:
+                    raise _err(
+                        "Z0032",
+                        "`block_max(...)` must be assigned directly to a local variable (e.g., `m = block_max(v)`).",
+                        node,
+                        self.filename,
+                        help_text="Assign `block_max(v)` to a variable first instead of nesting it inside another expression.",
+                    )
+                if len(args) != 1:
+                    raise _err("Z0032", "`block_max(x)` requires 1 `f32` argument.", node, self.filename)
+                v = self._lower_expr(args[0])
+                if v.ty != "f32":
+                    raise _err("Z0032", f"`block_max` requires `f32`, got `{v.ty}`.", node, self.filename)
+                self.uses_block_max = True
+                return BlockMaxExpr(ty="f32", span=sp, value=v)
 
             raise _err("Z0030", f"Unknown Zero intrinsic `{fn}`.", node, self.filename)
 
@@ -493,7 +547,7 @@ class _KernelLowerer:
                 if isinstance(tgt, ast.Name):
                     if tgt.id in self.tensors or tgt.id in self.shared or tgt.id in self.consts or tgt.id in self.scalar_params:
                         raise _err("Z0042", f"Cannot assign to immutable parameter/buffer/constant `{tgt.id}`.", tgt, self.filename)
-                    val = self._lower_expr(node.value)
+                    val = self._lower_expr(node.value, allow_block_reduce=True)
                     if tgt.id in self.env:
                         prev = self.env[tgt.id]
                         if prev != val.ty and not (_is_int_ty(prev) and _is_int_ty(val.ty)):
@@ -690,6 +744,7 @@ class _KernelLowerer:
             var_types=dict(self.env),
             span=self._sp(fn_node),
             uses_block_sum=self.uses_block_sum,
+            uses_block_max=self.uses_block_max,
         )
 
 

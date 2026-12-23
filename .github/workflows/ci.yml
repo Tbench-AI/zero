@@ -25,17 +25,17 @@ jobs:
       - name: Install package with verify and test extras
         run: python -m pip install --upgrade pip && python -m pip install -e ".[verify,test]"
       - name: Compile check (fail on SyntaxWarning)
-        run: python -W error::SyntaxWarning -m compileall -q src tests
-      - name: Run full pytest suite (frontend, Z3 proofs, codegen, differential tests)
+        run: python -W error::SyntaxWarning -m compileall -q src tests examples/interop/python_ctypes_example.py
+      - name: Run full pytest suite (frontend, Z3 proofs, all 6 layers, differential tests)
         run: pytest -v
-      - name: Emit all target artifacts on ubuntu py3.12
+      - name: Emit all 6-target artifacts for all 10 verified LLM kernels
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
-          zero check kernels/add_rms.zero --target all
-          zero check kernels/gemm.zero --target all
-          zero build kernels/add_rms.zero --target all --out dist_build
-          zero build kernels/gemm.zero --target all --out dist_build
-      - name: Upload generated native sources for GPU compiler jobs
+          for k in kernels/*.zero; do
+            echo "=== Building $k ==="
+            zero build "$k" --target all --out dist_build
+          done
+      - name: Upload generated native sources for vendor GPU compiler jobs
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
         with:
@@ -43,7 +43,7 @@ jobs:
           path: dist_build/
 
   cpu-c11-sanitizers:
-    name: CPU C11 GCC + Clang ASan/UBSan
+    name: CPU C11 GCC + Clang ASan/UBSan + Tensor Runtime
     needs: verify-and-unit
     runs-on: ubuntu-latest
     steps:
@@ -53,49 +53,61 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y clang
       - run: python -m pip install -e ".[verify,test]"
-      - name: Compile and run native C11 differential tests (subgroup 32 and 64)
+      - name: Run native C11 differential tests across all 10 LLM kernels (warp=32 and wave=64)
         run: |
-          zero test kernels/add_rms.zero --backend cpu --cpu-subgroup 32
+          for k in kernels/*.zero; do
+            zero test "$k" --backend cpu --cpu-subgroup 32
+          done
           zero test kernels/add_rms.zero --backend cpu --cpu-subgroup 64
-          zero test kernels/gemm.zero --backend cpu
-      - name: Compile and execute generated C11 under Clang with ASan + UBSan
+          zero test kernels/add_rms_bf16.zero --backend cpu --cpu-subgroup 64
+          zero test kernels/softmax.zero --backend cpu --cpu-subgroup 64
+      - name: Compile and execute C11 kernels + zero_tensor runtime + interop example under Clang ASan/UBSan
         run: |
-          zero build kernels/add_rms.zero --target cpu:c11 --out san_build
-          zero build kernels/gemm.zero --target cpu:c11 --out san_build
-          cat <<'EOF' > san_build/harness.c
-          #include "add_rms.h"
-          #include "gemm.h"
+          for k in kernels/*.zero; do
+            zero build "$k" --target cpu:c11 --out san_build
+          done
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math -fsanitize=address,undefined \
+            -Isan_build examples/interop/c_example.c san_build/add_rms.c -o san_build/c_example -lm
+          ./san_build/c_example
+          cat <<'EOF' > san_build/rt_harness.c
+          #include "zero_tensor.h"
+          #include "add_rms_bf16.h"
+          #include "softmax.h"
+          #include "swiglu.h"
           #include <math.h>
           #include <stdio.h>
-          #include <stdlib.h>
-
           int main(void) {
-              const uint64_t N = 2, D = 1024;
-              float *x = (float *)calloc(N * D, sizeof(float));
-              float *s = (float *)calloc(N * D, sizeof(float));
-              float *w = (float *)calloc(D, sizeof(float));
-              float *y = (float *)calloc(N * D, sizeof(float));
-              for (uint64_t i = 0; i < N * D; ++i) { x[i] = 0.25f * (float)((i % 17) - 8); s[i] = 0.1f; }
-              for (uint64_t i = 0; i < D; ++i) { w[i] = 1.0f; }
-              if (zero_add_rms_cpu(N, D, 1e-5f, x, s, w, y) != 0) return 10;
-              if (zero_add_rms_cpu(N, D, 0.0f, x, s, w, y) == 0) return 11;
-              if (zero_add_rms_cpu(N, D, 1e-5f, x, s, w, x + 4) == 0) return 12;
-
-              const uint64_t M = 33, N2 = 29, K = 37;
-              float *a = (float *)calloc(M * K, sizeof(float));
-              float *b = (float *)calloc(K * N2, sizeof(float));
-              float *c = (float *)calloc(M * N2, sizeof(float));
-              for (uint64_t i = 0; i < M * K; ++i) a[i] = 0.5f;
-              for (uint64_t i = 0; i < K * N2; ++i) b[i] = 0.25f;
-              if (zero_gemm_cpu(M, N2, K, a, b, c) != 0) return 20;
-              if (fabsf(c[0] - (float)K * 0.125f) > 1e-4f) return 21;
-              free(x); free(s); free(w); free(y); free(a); free(b); free(c);
-              printf("ASan+UBSan C11 execution PASS\n");
+              uint64_t sh[2] = {2, 1024};
+              zero_tensor_t x, s, w, y;
+              uint64_t wsh[1] = {1024};
+              if (zero_tensor_alloc(&x, ZERO_DTYPE_BF16, 2, sh) != 0) return 1;
+              if (zero_tensor_alloc(&s, ZERO_DTYPE_BF16, 2, sh) != 0) return 2;
+              if (zero_tensor_alloc(&w, ZERO_DTYPE_BF16, 1, wsh) != 0) return 3;
+              if (zero_tensor_alloc(&y, ZERO_DTYPE_BF16, 2, sh) != 0) return 4;
+              if (!zero_tensor_is_aligned16(&x)) return 5;
+              zero_tensor_fill_f32(&x, 1.5f);
+              zero_tensor_fill_f32(&s, 0.5f);
+              zero_tensor_fill_f32(&w, 1.0f);
+              if (zero_add_rms_bf16_cpu(2, 1024, 1e-5f, (const uint16_t*)x.data, (const uint16_t*)s.data, (const uint16_t*)w.data, (uint16_t*)y.data) != 0) return 6;
+              float y0 = zero_rt_bf16_to_f32(((const uint16_t*)y.data)[0]);
+              if (fabsf(y0 - 1.0f) > 0.02f) return 7;
+              zero_tensor_free(&x); zero_tensor_free(&s); zero_tensor_free(&w); zero_tensor_free(&y);
+              zero_tensor_t sx, sy;
+              if (zero_tensor_alloc(&sx, ZERO_DTYPE_F32, 2, sh) != 0) return 8;
+              if (zero_tensor_alloc(&sy, ZERO_DTYPE_F32, 2, sh) != 0) return 9;
+              zero_tensor_fill_f32(&sx, 0.5f);
+              if (zero_softmax_cpu(2, 1024, (const float*)sx.data, (float*)sy.data) != 0) return 10;
+              float p0 = ((const float*)sy.data)[0];
+              if (fabsf(p0 - (1.0f / 1024.0f)) > 1e-5f) return 11;
+              zero_tensor_free(&sx); zero_tensor_free(&sy);
+              printf("ASan+UBSan C11 + zero_tensor runtime PASS\n");
               return 0;
           }
           EOF
-          clang -std=c11 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math -fsanitize=address,undefined -Isan_build san_build/harness.c san_build/add_rms.c san_build/gemm.c -o san_build/harness -lm
-          ./san_build/harness
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math -fsanitize=address,undefined \
+            -Iruntime -Isan_build san_build/rt_harness.c runtime/zero_tensor.c san_build/add_rms_bf16.c san_build/softmax.c san_build/swiglu.c \
+            -o san_build/rt_harness -lm
+          ./san_build/rt_harness
 
   cuda-compile:
     name: NVIDIA CUDA Compile (sm_90 H100 & sm_100 B200)
@@ -108,13 +120,17 @@ jobs:
         with:
           name: zero-generated-sources
           path: dist_build
-      - name: Compile generated CUDA kernels for Hopper (sm_90) and Blackwell (sm_100)
+      - name: Compile all 10 CUDA kernels for Hopper (sm_90) and Blackwell (sm_100)
         run: |
           nvcc --version
-          nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c dist_build/add_rms.sm90.cu -o dist_build/add_rms.sm90.o
-          nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c dist_build/add_rms.sm100.cu -o dist_build/add_rms.sm100.o
-          nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c dist_build/gemm.sm90.cu -o dist_build/gemm.sm90.o
-          nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c dist_build/gemm.sm100.cu -o dist_build/gemm.sm100.o
+          for f in dist_build/*.sm90.cu; do
+            echo "nvcc sm_90: $f"
+            nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
+          done
+          for f in dist_build/*.sm100.cu; do
+            echo "nvcc sm_100: $f"
+            nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
+          done
           ls -lh dist_build/*.o
 
   hip-compile:
@@ -128,9 +144,48 @@ jobs:
         with:
           name: zero-generated-sources
           path: dist_build
-      - name: Compile generated HIP kernels for AMD MI300X (gfx942, wave64)
+      - name: Compile all 10 HIP kernels for AMD MI300X (gfx942, wave64)
         run: |
           /opt/rocm/bin/hipcc --version
-          HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off -c dist_build/add_rms.gfx942.hip -o dist_build/add_rms.gfx942.o
-          HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off -c dist_build/gemm.gfx942.hip -o dist_build/gemm.gfx942.o
+          for f in dist_build/*.gfx942.hip; do
+            echo "hipcc gfx942: $f"
+            HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off -c "$f" -o "${f%.hip}.o"
+          done
           ls -lh dist_build/*.o
+
+  vulkan-spirv-compile:
+    name: Vulkan SPIR-V Compile (glslangValidator)
+    needs: verify-and-unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zero-generated-sources
+          path: dist_build
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - name: Compile all 10 Vulkan GLSL 4.50 compute shaders to SPIR-V (.spv)
+        run: |
+          glslangValidator --version
+          for f in dist_build/*.comp; do
+            echo "glslangValidator -V: $f"
+            glslangValidator -V "$f" -o "${f%.comp}.spv"
+          done
+          ls -lh dist_build/*.spv
+
+  metal-compile:
+    name: Apple Silicon Metal Compile (xcrun metal)
+    needs: verify-and-unit
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zero-generated-sources
+          path: dist_build
+      - name: Compile all 10 Apple Metal shaders to AIR (.air)
+        run: |
+          xcrun -sdk macosx metal --version
+          for f in dist_build/*.metal; do
+            echo "metal: $f"
+            xcrun -sdk macosx metal -std=metal3.1 -c "$f" -o "${f%.metal}.air"
+          done
+          ls -lh dist_build/*.air

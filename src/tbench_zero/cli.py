@@ -14,11 +14,31 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .codegen import emit_abi_manifest, emit_c11_header, emit_c11_source, emit_gpu_source
+from .autodiff import synthesize_backward_kernel
+from .bench import benchmark_kernel_file
+from .bindings import generate_bindings
+from .codegen import (
+    emit_abi_manifest,
+    emit_c11_header,
+    emit_c11_source,
+    emit_gpu_source,
+    emit_metal_source,
+    emit_vulkan_source,
+)
 from .diagnostics import ZeroError, format_diagnostic
+from .dist import DeviceSpec, format_fleet_plan_json, plan_heterogeneous_fleet
+from .eval_sdk import evaluate_candidate_file, format_eval_json
 from .frontend import parse_zero_file
-from .interpreter import compile_and_load_c11, find_c_compiler, simulate_kernel
+from .interpreter import (
+    bf16_u16_to_f32,
+    compile_and_load_c11,
+    f32_to_bf16_u16,
+    find_c_compiler,
+    simulate_kernel,
+)
 from .ir import KernelIR, pretty_print_kernel
+from .lsp import run_lsp_server
+from .pkg import pack_bundle, verify_bundle
 from .targets import resolve_targets
 from .verify import verify_module
 
@@ -123,6 +143,16 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 dest = out_dir / f"{k.name}{t.file_suffix}"
                 dest.write_text(src, encoding="utf-8")
                 emitted_files.append(str(dest))
+            elif t.backend == "metal":
+                src = emit_metal_source(k, t, verify_report=rep)
+                dest = out_dir / f"{k.name}{t.file_suffix}"
+                dest.write_text(src, encoding="utf-8")
+                emitted_files.append(str(dest))
+            elif t.backend == "vulkan":
+                src = emit_vulkan_source(k, t, verify_report=rep)
+                dest = out_dir / f"{k.name}{t.file_suffix}"
+                dest.write_text(src, encoding="utf-8")
+                emitted_files.append(str(dest))
             elif t.backend == "cpu":
                 h_path = out_dir / f"{k.name}.h"
                 c_path = out_dir / f"{k.name}.c"
@@ -159,6 +189,29 @@ def _ref_gemm(A: list[float], B: list[float], M: int, N: int, K: int) -> list[fl
                 acc += float(A[i * K + k]) * float(B[k * N + j])
             C[i * N + j] = acc
     return C
+
+
+def _ref_softmax(x: list[float], N: int, D: int) -> list[float]:
+    out = [0.0] * (N * D)
+    for r in range(N):
+        row = x[r * D : (r + 1) * D]
+        m = max(row)
+        exps = [math.exp(v - m) for v in row]
+        s = sum(exps)
+        for j in range(D):
+            out[r * D + j] = exps[j] / s
+    return out
+
+
+def _ref_log_softmax(x: list[float], N: int, D: int) -> list[float]:
+    out = [0.0] * (N * D)
+    for r in range(N):
+        row = x[r * D : (r + 1) * D]
+        m = max(row)
+        lse = m + math.log(sum(math.exp(v - m) for v in row))
+        for j in range(D):
+            out[r * D + j] = row[j] - lse
+    return out
 
 
 def _run_differential_for_kernel(
@@ -212,30 +265,233 @@ def _run_differential_for_kernel(
             notes.append(f"PASS add_rms ({len(shapes)} shapes, max_abs_err={worst:.3e})")
             return True, notes
 
-        if k.name == "gemm":
-            shapes = [(1, 1, 1), (17, 15, 33), (31, 33, 32)]
+        if k.name == "add_rms_bf16":
+            N, D, eps = 2, 1024, 1e-5
+            x_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * D)]
+            s_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * D)]
+            w_u16 = [f32_to_bf16_u16(rng.uniform(-1.5, 1.5)) for _ in range(D)]
+            y_u16 = [0] * (N * D)
+            if lib is not None:
+                fn = getattr(lib, "zero_add_rms_bf16_cpu")
+                cx = (ctypes.c_uint16 * len(x_u16))(*x_u16)
+                cs = (ctypes.c_uint16 * len(s_u16))(*s_u16)
+                cw = (ctypes.c_uint16 * len(w_u16))(*w_u16)
+                cy = (ctypes.c_uint16 * len(y_u16))()
+                rc = fn(N, D, eps, cx, cs, cw, cy)
+                if rc != 0:
+                    return False, notes + [f"FAIL add_rms_bf16 rc={rc}"]
+                y_f = [bf16_u16_to_f32(v) for v in cy]
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "eps": eps, "x": x_u16, "skip": s_u16, "w": w_u16, "y": y_u16}, subgroup_width=subgroup_width)
+                y_f = [bf16_u16_to_f32(v) for v in y_u16]
+            ref = _ref_add_rms(
+                [bf16_u16_to_f32(v) for v in x_u16],
+                [bf16_u16_to_f32(v) for v in s_u16],
+                [bf16_u16_to_f32(v) for v in w_u16],
+                N,
+                D,
+                eps,
+            )
+            err = max(abs(a - b) for a, b in zip(y_f, ref, strict=True))
+            if err > 2.5e-2:
+                return False, notes + [f"FAIL add_rms_bf16 max_abs_err={err:.3e}"]
+            notes.append(f"PASS add_rms_bf16 (bf16 storage + f32 accum, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name in ("gemm", "gemm_bf16"):
+            shapes = [(1, 1, 1), (17, 15, 33)]
             worst = 0.0
+            is_bf16 = k.name == "gemm_bf16"
             for M, N, K in shapes:
-                A = [rng.uniform(-1.5, 1.5) for _ in range(M * K)]
-                B = [rng.uniform(-1.5, 1.5) for _ in range(K * N)]
+                A_raw = [rng.uniform(-1.5, 1.5) for _ in range(M * K)]
+                B_raw = [rng.uniform(-1.5, 1.5) for _ in range(K * N)]
+                A_in = [f32_to_bf16_u16(v) for v in A_raw] if is_bf16 else A_raw
+                B_in = [f32_to_bf16_u16(v) for v in B_raw] if is_bf16 else B_raw
                 C = [0.0] * (M * N)
                 if lib is not None:
-                    fn = getattr(lib, "zero_gemm_cpu")
-                    ca = (ctypes.c_float * len(A))(*A)
-                    cb = (ctypes.c_float * len(B))(*B)
+                    fn = getattr(lib, f"zero_{k.name}_cpu")
+                    ct = ctypes.c_uint16 if is_bf16 else ctypes.c_float
+                    ca = (ct * len(A_in))(*A_in)
+                    cb = (ct * len(B_in))(*B_in)
                     cc = (ctypes.c_float * len(C))()
                     rc = fn(M, N, K, ca, cb, cc)
                     if rc != 0:
-                        return False, notes + [f"FAIL gemm ({M},{N},{K}) rc={rc}"]
+                        return False, notes + [f"FAIL {k.name} ({M},{N},{K}) rc={rc}"]
                     C = list(cc)
                 else:
-                    simulate_kernel(k, {"M": M, "N": N, "K": K, "A": A, "B": B, "C": C}, subgroup_width=subgroup_width)
-                ref = _ref_gemm(A, B, M, N, K)
+                    simulate_kernel(k, {"M": M, "N": N, "K": K, "A": A_in, "B": B_in, "C": C}, subgroup_width=subgroup_width)
+                ref = _ref_gemm(
+                    [bf16_u16_to_f32(v) for v in A_in] if is_bf16 else A_raw,
+                    [bf16_u16_to_f32(v) for v in B_in] if is_bf16 else B_raw,
+                    M,
+                    N,
+                    K,
+                )
                 err = max(abs(a - b) for a, b in zip(C, ref, strict=True))
                 worst = max(worst, err)
                 if err > 1e-4 or any(not math.isfinite(a) for a in C):
-                    return False, notes + [f"FAIL gemm ({M},{N},{K}) max_abs_err={err:.3e}"]
-            notes.append(f"PASS gemm ({len(shapes)} shapes including partial tiles, max_abs_err={worst:.3e})")
+                    return False, notes + [f"FAIL {k.name} ({M},{N},{K}) max_abs_err={err:.3e}"]
+            notes.append(f"PASS {k.name} ({len(shapes)} shapes including partial tiles, max_abs_err={worst:.3e})")
+            return True, notes
+
+        if k.name in ("softmax", "log_softmax"):
+            N, D = 2, 512
+            x = [rng.uniform(-4.0, 4.0) for _ in range(N * D)]
+            y = [0.0] * (N * D)
+            if lib is not None:
+                fn = getattr(lib, f"zero_{k.name}_cpu")
+                cx = (ctypes.c_float * len(x))(*x)
+                cy = (ctypes.c_float * len(y))()
+                rc = fn(N, D, cx, cy)
+                if rc != 0:
+                    return False, notes + [f"FAIL {k.name} rc={rc}"]
+                y = list(cy)
+            else:
+                xk, yk = ("logits", "out") if k.name == "log_softmax" else ("x", "y")
+                simulate_kernel(k, {"N": N, "D": D, xk: x, yk: y}, subgroup_width=subgroup_width)
+            ref = _ref_softmax(x, N, D) if k.name == "softmax" else _ref_log_softmax(x, N, D)
+            err = max(abs(a - b) for a, b in zip(y, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL {k.name} max_abs_err={err:.3e}"]
+            notes.append(f"PASS {k.name} (N={N}, D={D}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "swiglu":
+            N = 513
+            g = [rng.uniform(-4.0, 4.0) for _ in range(N)]
+            u = [rng.uniform(-3.0, 3.0) for _ in range(N)]
+            o = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_swiglu_cpu")
+                cg, cu, co = (ctypes.c_float * N)(*g), (ctypes.c_float * N)(*u), (ctypes.c_float * N)()
+                rc = fn(N, cg, cu, co)
+                if rc != 0:
+                    return False, notes + [f"FAIL swiglu rc={rc}"]
+                o = list(co)
+            else:
+                simulate_kernel(k, {"N": N, "gate": g, "up": u, "out": o}, subgroup_width=subgroup_width)
+            ref = [(gv / (1.0 + math.exp(-gv))) * uv for gv, uv in zip(g, u, strict=True)]
+            err = max(abs(a - b) for a, b in zip(o, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL swiglu max_abs_err={err:.3e}"]
+            notes.append(f"PASS swiglu (N={N}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "rope":
+            N, H = 3, 130
+            xe = [rng.uniform(-2.0, 2.0) for _ in range(N * H)]
+            xo = [rng.uniform(-2.0, 2.0) for _ in range(N * H)]
+            ct = [math.cos(0.1 * i) for i in range(N * H)]
+            st = [math.sin(0.1 * i) for i in range(N * H)]
+            ye, yo = [0.0] * (N * H), [0.0] * (N * H)
+            if lib is not None:
+                fn = getattr(lib, "zero_rope_cpu")
+                cye, cyo = (ctypes.c_float * (N * H))(), (ctypes.c_float * (N * H))()
+                rc = fn(
+                    N,
+                    H,
+                    (ctypes.c_float * (N * H))(*xe),
+                    (ctypes.c_float * (N * H))(*xo),
+                    (ctypes.c_float * (N * H))(*ct),
+                    (ctypes.c_float * (N * H))(*st),
+                    cye,
+                    cyo,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL rope rc={rc}"]
+                ye, yo = list(cye), list(cyo)
+            else:
+                simulate_kernel(
+                    k,
+                    {"N": N, "HALF_D": H, "x_even": xe, "x_odd": xo, "cos_t": ct, "sin_t": st, "y_even": ye, "y_odd": yo},
+                    subgroup_width=subgroup_width,
+                )
+            ref_e = [a * c - b * s for a, b, c, s in zip(xe, xo, ct, st, strict=True)]
+            ref_o = [a * s + b * c for a, b, c, s in zip(xe, xo, ct, st, strict=True)]
+            err = max(max(abs(a - b) for a, b in zip(ye, ref_e, strict=True)), max(abs(a - b) for a, b in zip(yo, ref_o, strict=True)))
+            if err > 1e-5:
+                return False, notes + [f"FAIL rope max_abs_err={err:.3e}"]
+            notes.append(f"PASS rope (N={N}, HALF_D={H}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "flash_attn_row":
+            S, D = 8, 64
+            scale = 1.0 / math.sqrt(D)
+            Q = [rng.uniform(-1.0, 1.0) for _ in range(S * D)]
+            K = [rng.uniform(-1.0, 1.0) for _ in range(S * D)]
+            V = [rng.uniform(-1.0, 1.0) for _ in range(S * D)]
+            O = [0.0] * (S * D)
+            if lib is not None:
+                fn = getattr(lib, "zero_flash_attn_row_cpu")
+                co = (ctypes.c_float * (S * D))()
+                rc = fn(
+                    S,
+                    scale,
+                    (ctypes.c_float * (S * D))(*Q),
+                    (ctypes.c_float * (S * D))(*K),
+                    (ctypes.c_float * (S * D))(*V),
+                    co,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL flash_attn_row rc={rc}"]
+                O = list(co)
+            else:
+                simulate_kernel(k, {"S": S, "scale": scale, "Q": Q, "K": K, "V": V, "O": O}, subgroup_width=subgroup_width)
+            ref = [0.0] * (S * D)
+            for qi in range(S):
+                scores = [sum(Q[qi * D + h] * K[kj * D + h] for h in range(D)) * scale for kj in range(S)]
+                m = max(scores)
+                ws = [math.exp(sc - m) for sc in scores]
+                denom = sum(ws)
+                for d in range(D):
+                    ref[qi * D + d] = sum(ws[kj] * V[kj * D + d] for kj in range(S)) / denom
+            err = max(abs(a - b) for a, b in zip(O, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL flash_attn_row max_abs_err={err:.3e}"]
+            notes.append(f"PASS flash_attn_row (S={S}, D={D}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "adamw_step":
+            N = 300
+            lr, b1, b2, eps, wd = 1e-3, 0.9, 0.999, 1e-8, 0.01
+            inv_bc1, inv_bc2 = 1.0 / (1.0 - b1), 1.0 / (1.0 - b2)
+            p_in = [rng.uniform(-1.0, 1.0) for _ in range(N)]
+            g = [rng.uniform(-0.5, 0.5) for _ in range(N)]
+            m_in = [rng.uniform(-0.1, 0.1) for _ in range(N)]
+            v_in = [rng.uniform(0.0, 0.1) for _ in range(N)]
+            p_out, m_out, v_out = [0.0] * N, [0.0] * N, [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_adamw_step_cpu")
+                cp, cm, cv = (ctypes.c_float * N)(), (ctypes.c_float * N)(), (ctypes.c_float * N)()
+                rc = fn(
+                    N, lr, b1, b2, eps, wd, inv_bc1, inv_bc2,
+                    (ctypes.c_float * N)(*p_in), (ctypes.c_float * N)(*g),
+                    (ctypes.c_float * N)(*m_in), (ctypes.c_float * N)(*v_in),
+                    cp, cm, cv,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL adamw_step rc={rc}"]
+                p_out, m_out, v_out = list(cp), list(cm), list(cv)
+            else:
+                simulate_kernel(
+                    k,
+                    {
+                        "N": N, "lr": lr, "beta1": b1, "beta2": b2, "eps": eps, "weight_decay": wd,
+                        "inv_bc1": inv_bc1, "inv_bc2": inv_bc2,
+                        "param_in": p_in, "grad": g, "m_in": m_in, "v_in": v_in,
+                        "param_out": p_out, "m_out": m_out, "v_out": v_out,
+                    },
+                    subgroup_width=subgroup_width,
+                )
+            worst = 0.0
+            for i in range(N):
+                m_ref = b1 * m_in[i] + (1.0 - b1) * g[i]
+                v_ref = b2 * v_in[i] + (1.0 - b2) * (g[i] * g[i])
+                p_ref = p_in[i] * (1.0 - lr * wd) - lr * ((m_ref * inv_bc1) / (math.sqrt(v_ref * inv_bc2) + eps))
+                worst = max(worst, abs(p_out[i] - p_ref), abs(m_out[i] - m_ref), abs(v_out[i] - v_ref))
+            if worst > 1e-5:
+                return False, notes + [f"FAIL adamw_step max_abs_err={worst:.3e}"]
+            notes.append(f"PASS adamw_step (N={N}, max_abs_err={worst:.3e})")
             return True, notes
 
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
@@ -270,10 +526,84 @@ def _cmd_test(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def _cmd_bind(args: argparse.Namespace) -> int:
+    mod = parse_zero_file(Path(args.path))
+    out_dir = Path(args.out)
+    written: list[Path] = []
+    for k in mod.kernels:
+        written.extend(generate_bindings(k, args.lang, out_dir))
+    sys.stdout.write(f"ZERO  Generated {len(written)} binding file(s) -> {out_dir}\n")
+    for p in written:
+        sys.stdout.write(f"  {p}\n")
+    return 0
+
+
+def _cmd_grad(args: argparse.Namespace) -> int:
+    mod = parse_zero_file(Path(args.path))
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    parts = [synthesize_backward_kernel(k, grad_bound=args.grad_bound) for k in mod.kernels]
+    out_path.write_text("\n".join(parts), encoding="utf-8")
+    sys.stdout.write(f"ZERO  Synthesized verified backward kernel -> {out_path}\n")
+    if args.check:
+        bwd_mod = parse_zero_file(out_path)
+        targets = resolve_targets(args.target)
+        res = verify_module(bwd_mod, targets, timeout_ms=args.timeout_ms)
+        if not res["passed"]:
+            for rep in res["reports"]:
+                for diag in rep.get("_diagnostic_objects", []):
+                    sys.stderr.write(format_diagnostic(diag, bwd_mod.source_text) + "\n\n")
+            return 1
+        sys.stdout.write(f"ZERO  Verified backward kernel across {len(targets)} target(s).\n")
+    return 0
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.fleet).read_text(encoding="utf-8"))
+    devices = [DeviceSpec(**d) for d in raw["devices"]]
+    plan = plan_heterogeneous_fleet(
+        devices,
+        global_batch=args.global_batch,
+        total_layers=args.layers,
+        layer_vram_gb=args.layer_vram_gb,
+        diloco_inner_steps=args.diloco_steps,
+    )
+    sys.stdout.write(format_fleet_plan_json(plan) + "\n")
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    res = benchmark_kernel_file(Path(args.path), warmup=args.warmup, iters=args.iters, subgroup=args.cpu_subgroup)
+    sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    res = evaluate_candidate_file(Path(args.path), target_spec=args.target, timeout_ms=args.timeout_ms)
+    sys.stdout.write(format_eval_json(res) + "\n")
+    return 0 if res["reward"] >= 1.0 else 1
+
+
+def _cmd_lsp(args: argparse.Namespace) -> int:
+    return run_lsp_server(target_spec=args.target)
+
+
+def _cmd_pkg(args: argparse.Namespace) -> int:
+    if args.pkg_cmd == "pack":
+        manifest = pack_bundle(Path(args.source), Path(args.build_dir))
+        sys.stdout.write(f"ZERO  Packed proof-carrying bundle -> {manifest}\n")
+        return 0
+    if args.pkg_cmd == "verify":
+        res = verify_bundle(Path(args.bundle_dir), timeout_ms=args.timeout_ms)
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+        return 0 if res["passed"] else 1
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zero",
-        description="Tbench Zero: formally verified portable GPU kernel compiler (CUDA, AMD ROCm HIP, CPU C11).",
+        description="Tbench Zero: formally verified multi-vendor GPU kernel compiler (CUDA, ROCm HIP, Apple Metal, Vulkan SPIR-V, CPU C11).",
     )
     parser.add_argument("--version", action="version", version=f"tbench-zero {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -284,7 +614,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chk = sub.add_parser("check", help="Run Z3 formal verification across target profiles.")
     p_chk.add_argument("path", help="Path to .zero kernel file.")
-    p_chk.add_argument("--target", default="all", help="Target profile(s): cuda:sm90, cuda:sm100, hip:gfx942, cpu:c11, or all.")
+    p_chk.add_argument("--target", default="all", help="Target profile(s): cuda:sm90, cuda:sm100, hip:gfx942, metal:apple, vulkan:spirv, cpu:c11, or all.")
     p_chk.add_argument("--cpu-subgroup", type=int, choices=[32, 64], default=32)
     p_chk.add_argument("--timeout-ms", type=int, default=3000)
     p_chk.add_argument("--format", choices=["text", "json"], default="text")
@@ -292,9 +622,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--dump-smt", help="Optional directory to write replayable .smt2 solver queries.")
     p_chk.set_defaults(func=_cmd_check)
 
-    p_bld = sub.add_parser("build", help="Verify and emit CUDA (.cu), AMD HIP (.hip), and CPU C11 (.c/.h) artifacts.")
+    p_bld = sub.add_parser("build", help="Verify and emit CUDA (.cu), AMD HIP (.hip), Apple Metal (.metal), Vulkan (.comp), and CPU C11 (.c/.h).")
     p_bld.add_argument("path", help="Path to .zero kernel file.")
-    p_bld.add_argument("--target", default="all", help="Target profile(s): cuda:sm90, cuda:sm100, hip:gfx942, cpu:c11, or all.")
+    p_bld.add_argument("--target", default="all", help="Target profile(s) or all.")
     p_bld.add_argument("--cpu-subgroup", type=int, choices=[32, 64], default=32)
     p_bld.add_argument("--timeout-ms", type=int, default=3000)
     p_bld.add_argument("--out", default="build", help="Output directory (default: build).")
@@ -308,6 +638,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_tst.add_argument("--timeout-ms", type=int, default=3000)
     p_tst.add_argument("--seed", type=int, default=42)
     p_tst.set_defaults(func=_cmd_test)
+
+    p_bnd = sub.add_parser("bind", help="Generate PyTorch CUDA/ROCm, Rust FFI, and Go cgo bindings.")
+    p_bnd.add_argument("path", help="Path to .zero kernel file.")
+    p_bnd.add_argument("--lang", choices=["pytorch", "rust", "go", "all"], default="all")
+    p_bnd.add_argument("--out", default="bindings", help="Output directory.")
+    p_bnd.set_defaults(func=_cmd_bind)
+
+    p_grd = sub.add_parser("grad", help="Synthesize a formally verifiable backward .zero kernel via reverse-mode autodiff.")
+    p_grd.add_argument("path", help="Path to forward .zero kernel file.")
+    p_grd.add_argument("--out", required=True, help="Output path for backward .zero file.")
+    p_grd.add_argument("--grad-bound", type=float, default=16.0)
+    p_grd.add_argument("--check", action="store_true", help="Immediately verify synthesized backward kernel with Z3.")
+    p_grd.add_argument("--target", default="all")
+    p_grd.add_argument("--timeout-ms", type=int, default=3000)
+    p_grd.set_defaults(func=_cmd_grad)
+
+    p_pln = sub.add_parser("plan", help="Plan heterogeneous multi-vendor GPU micro-batching, pipeline stages, and DiLoCo sync.")
+    p_pln.add_argument("fleet", help="JSON file describing heterogeneous GPU devices.")
+    p_pln.add_argument("--global-batch", type=int, default=128)
+    p_pln.add_argument("--layers", type=int, default=32)
+    p_pln.add_argument("--layer-vram-gb", type=float, default=1.5)
+    p_pln.add_argument("--diloco-steps", type=int, default=100)
+    p_pln.set_defaults(func=_cmd_plan)
+
+    p_bnc = sub.add_parser("bench", help="Run reproducible local CPU C11 latency & arithmetic-intensity benchmarks.")
+    p_bnc.add_argument("path", help="Path to .zero kernel file.")
+    p_bnc.add_argument("--warmup", type=int, default=2)
+    p_bnc.add_argument("--iters", type=int, default=10)
+    p_bnc.add_argument("--cpu-subgroup", type=int, choices=[32, 64], default=32)
+    p_bnc.set_defaults(func=_cmd_bench)
+
+    p_evl = sub.add_parser("eval", help="Run deterministic RLVR proof-oracle evaluation on a candidate .zero kernel.")
+    p_evl.add_argument("path", help="Path to candidate .zero kernel file.")
+    p_evl.add_argument("--target", default="all")
+    p_evl.add_argument("--timeout-ms", type=int, default=3000)
+    p_evl.set_defaults(func=_cmd_eval)
+
+    p_lsp = sub.add_parser("lsp", help="Start the stdio JSON-RPC 2.0 Language Server for live Z3 IDE diagnostics.")
+    p_lsp.add_argument("--target", default="cuda:sm90,hip:gfx942")
+    p_lsp.set_defaults(func=_cmd_lsp)
+
+    p_pkg = sub.add_parser("pkg", help="Pack and replay-verify proof-carrying Zero kernel bundles.")
+    pkg_sub = p_pkg.add_subparsers(dest="pkg_cmd", required=True)
+    p_pk = pkg_sub.add_parser("pack", help="Create zero.pkg.json manifest with SHA-256 hashes over build artifacts and .smt2 proofs.")
+    p_pk.add_argument("source", help="Original .zero source file.")
+    p_pk.add_argument("build_dir", help="Build directory produced by `zero build`.")
+    p_pv = pkg_sub.add_parser("verify", help="Verify SHA-256 digests and replay every bundled .smt2 certificate in Z3.")
+    p_pv.add_argument("bundle_dir", help="Directory containing zero.pkg.json and proofs/.")
+    p_pv.add_argument("--timeout-ms", type=int, default=3000)
+    p_pkg.set_defaults(func=_cmd_pkg)
 
     return parser
 

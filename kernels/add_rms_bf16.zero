@@ -1,0 +1,32 @@
+T: const = 256
+BLOCK_SIZE: const = 4 * T
+
+@kernel(grid=(N,), block=(T,))
+def add_rms_bf16(
+    N: dim,
+    D: dim,
+    eps: f32,
+    x: In[bf16, N, D],
+    skip: In[bf16, N, D],
+    w: In[bf16, D],
+    y: Out[bf16, N, D],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % BLOCK_SIZE == 0)
+    requires(isfinite(eps) and eps <= 1.0)
+    requires(eps > 0.0)
+    requires(bounded(x, 1024.0) and bounded(skip, 1024.0))
+    requires(bounded(w, 1024.0))
+    r = bid(0)
+    t = tid(0)
+    ss = 0.0
+    for b in range(0, D, BLOCK_SIZE):
+        j = b + 4 * t
+        u = load4(x, r, j) + load4(skip, r, j)
+        ss = ss + dot4(u, u)
+    s = block_sum(ss)
+    inv = 1.0 / sqrt(s / f32(D) + eps)
+    for b in range(0, D, BLOCK_SIZE):
+        j = b + 4 * t
+        u = load4(x, r, j) + load4(skip, r, j)
+        store4(y, r, j, (u * inv) * load4(w, j))

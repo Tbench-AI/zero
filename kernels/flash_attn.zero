@@ -1,0 +1,44 @@
+# Verified scaled dot-product attention (1 query row per block, D=64 head dim, scale <= 1/sqrt(64)=0.125).
+# Uses shared query cache + numerically stable 2-pass max/sum softmax over keys/values.
+
+HEAD_DIM: const = 64
+
+@kernel(grid=(S,), block=(HEAD_DIM,))
+def flash_attn_row(
+    S: dim,
+    scale: f32,
+    Q: In[f32, S, HEAD_DIM],
+    K: In[f32, S, HEAD_DIM],
+    V: In[f32, S, HEAD_DIM],
+    O: Out[f32, S, HEAD_DIM],
+):
+    requires(S > 0 and S <= 2048)
+    requires(isfinite(scale) and scale > 0.0 and scale <= 0.125)
+    requires(bounded(Q, 2.0) and bounded(K, 2.0) and bounded(V, 16.0))
+    q_sh = shared(f32, HEAD_DIM)
+    qi = bid(0)
+    d = tid(0)
+    q_sh[d] = Q[qi, d]
+    sync_threads()
+
+    # Pass 1: compute max attention score (bounded in [-32, 32] under scale <= 0.125)
+    m_val = -32.0
+    for kj in range(0, S, 1):
+        dot_qk = 0.0
+        for h in range(0, HEAD_DIM, 1):
+            dot_qk = dot_qk + q_sh[h] * K[kj, h]
+        score = dot_qk * scale
+        m_val = max(m_val, score)
+
+    # Pass 2: accumulate unnormalized weighted V and softmax denominator (proved > 0)
+    denom = 0.0
+    out_acc = 0.0
+    for kj in range(0, S, 1):
+        dot_qk = 0.0
+        for h in range(0, HEAD_DIM, 1):
+            dot_qk = dot_qk + q_sh[h] * K[kj, h]
+        w = exp(min(dot_qk * scale - m_val, 0.0))
+        denom = denom + w
+        out_acc = out_acc + w * V[kj, d]
+
+    O[qi, d] = out_acc / denom

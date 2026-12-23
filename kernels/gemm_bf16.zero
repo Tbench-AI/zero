@@ -1,0 +1,29 @@
+T: const = 16
+
+@kernel(grid=(ceildiv(N, T), ceildiv(M, T)), block=(T, T))
+def gemm_bf16(
+    M: dim,
+    N: dim,
+    K: dim,
+    A: In[bf16, M, K],
+    B: In[bf16, K, N],
+    C: Out[f32, M, N],
+):
+    requires(M > 0 and N > 0 and K > 0 and K <= 16384)
+    requires(bounded(A, 1024.0) and bounded(B, 1024.0))
+    a = shared(f32, T, T)
+    b = shared(f32, T, T)
+    tx = tid(0)
+    ty = tid(1)
+    i = bid(1) * T + ty
+    j = bid(0) * T + tx
+    acc = 0.0
+    for p in range(0, K, T):
+        a[ty, tx] = A[i, p + tx] if i < M and p + tx < K else 0.0
+        b[ty, tx] = B[p + ty, j] if p + ty < K and j < N else 0.0
+        sync_threads()
+        for k in range(0, T, 1):
+            acc = acc + a[ty, k] * b[k, tx]
+        sync_threads()
+    if i < M and j < N:
+        C[i, j] = acc

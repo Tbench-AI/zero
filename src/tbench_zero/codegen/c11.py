@@ -6,16 +6,20 @@ from typing import Any
 
 from .. import __version__
 from ..ir import (
+    AbsExpr,
     AssignStmt,
     BidExpr,
     BinOp,
+    BlockMaxExpr,
     BlockSumExpr,
     BoolLit,
     BoundedExpr,
     CastF32,
     CeilDivExpr,
+    CosExpr,
     DimRef,
     Dot4Expr,
+    ExpExpr,
     Expr,
     FloatLit,
     ForStmt,
@@ -26,10 +30,14 @@ from ..ir import (
     IsFiniteExpr,
     KernelIR,
     Load4Expr,
+    LogExpr,
+    MaxExpr,
+    MinExpr,
     ScalarParam,
     SelectExpr,
     SharedLoad,
     SharedStoreStmt,
+    SinExpr,
     SqrtExpr,
     Stmt,
     Store4Stmt,
@@ -59,6 +67,10 @@ def _c_type(ty: str) -> str:
     }[ty]
 
 
+def _tensor_c_elem(dtype: str) -> str:
+    return "float" if dtype == "f32" else "uint16_t"
+
+
 def _dim_c(d: DimRef) -> str:
     return str(d.const_val) if d.const_val is not None else f"(uint64_t)({d.name})"
 
@@ -75,7 +87,7 @@ def _linear_offset_c(tp: TensorParam, idx_strs: list[str]) -> str:
 def _stmt_contains_sync(st: Stmt) -> bool:
     if isinstance(st, SyncThreadsStmt):
         return True
-    if isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+    if isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
         return True
     if isinstance(st, ForStmt):
         return any(_stmt_contains_sync(b) for b in st.body)
@@ -100,7 +112,7 @@ def _cpu_param_sig(k: KernelIR) -> str:
     for p in k.params:
         if isinstance(p, TensorParam):
             qual = "const " if p.access == "In" else ""
-            parts.append(f"{qual}float *{p.name}")
+            parts.append(f"{qual}{_tensor_c_elem(p.dtype)} *{p.name}")
         elif isinstance(p, ScalarParam):
             parts.append(f"{_c_type(p.dtype)} {p.name}")
     return ", ".join(parts)
@@ -154,6 +166,20 @@ class _C11Emitter:
             return f"((float)({self.expr(e.value, thread_ctx=thread_ctx)}))"
         if isinstance(e, SqrtExpr):
             return f"sqrtf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, ExpExpr):
+            return f"expf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, LogExpr):
+            return f"logf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, SinExpr):
+            return f"sinf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, CosExpr):
+            return f"cosf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, AbsExpr):
+            return f"fabsf({self.expr(e.value, thread_ctx=thread_ctx)})"
+        if isinstance(e, MaxExpr):
+            return f"fmaxf({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
+        if isinstance(e, MinExpr):
+            return f"fminf({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
         if isinstance(e, UnaryOp):
             op = "!" if e.op == "not" else "-"
             return f"({op}({self.expr(e.operand, thread_ctx=thread_ctx)}))"
@@ -185,13 +211,22 @@ class _C11Emitter:
         if isinstance(e, GlobalLoad):
             tp = self.tensors[e.tensor]
             off = _linear_offset_c(tp, [self.expr(i, thread_ctx=thread_ctx) for i in e.indices])
-            return f"{e.tensor}[{off}]"
+            raw = f"{e.tensor}[{off}]"
+            if tp.dtype == "bf16":
+                return f"zero_bf16_to_f32({raw})"
+            if tp.dtype == "fp16":
+                return f"zero_fp16_to_f32({raw})"
+            return raw
         if isinstance(e, SharedLoad):
             idx = "".join(f"[{self.expr(i, thread_ctx=thread_ctx)}]" for i in e.indices)
             return f"{e.array}{idx}"
         if isinstance(e, Load4Expr):
             tp = self.tensors[e.tensor]
             off = _linear_offset_c(tp, [self.expr(i, thread_ctx=thread_ctx) for i in e.indices])
+            if tp.dtype == "bf16":
+                return f"zero_load4_bf16({e.tensor} + {off})"
+            if tp.dtype == "fp16":
+                return f"zero_load4_fp16({e.tensor} + {off})"
             return f"zero_load4({e.tensor} + {off})"
         if isinstance(e, Dot4Expr):
             return f"zero_dot4({self.expr(e.left, thread_ctx=thread_ctx)}, {self.expr(e.right, thread_ctx=thread_ctx)})"
@@ -208,11 +243,22 @@ class _C11Emitter:
             elif isinstance(st, GlobalStoreStmt):
                 tp = self.tensors[st.tensor]
                 off = _linear_offset_c(tp, [self.expr(i, thread_ctx=True) for i in st.indices])
-                out.append(f"{indent}{st.tensor}[{off}] = {self.expr(st.value, thread_ctx=True)};")
+                rhs = self.expr(st.value, thread_ctx=True)
+                if tp.dtype == "bf16":
+                    rhs = f"zero_f32_to_bf16({rhs})"
+                elif tp.dtype == "fp16":
+                    rhs = f"zero_f32_to_fp16({rhs})"
+                out.append(f"{indent}{st.tensor}[{off}] = {rhs};")
             elif isinstance(st, Store4Stmt):
                 tp = self.tensors[st.tensor]
                 off = _linear_offset_c(tp, [self.expr(i, thread_ctx=True) for i in st.indices])
-                out.append(f"{indent}zero_store4({st.tensor} + {off}, {self.expr(st.value, thread_ctx=True)});")
+                rhs = self.expr(st.value, thread_ctx=True)
+                if tp.dtype == "bf16":
+                    out.append(f"{indent}zero_store4_bf16({st.tensor} + {off}, {rhs});")
+                elif tp.dtype == "fp16":
+                    out.append(f"{indent}zero_store4_fp16({st.tensor} + {off}, {rhs});")
+                else:
+                    out.append(f"{indent}zero_store4({st.tensor} + {off}, {rhs});")
             elif isinstance(st, ForStmt):
                 self.loop_vars.add(st.var)
                 tid = self._next_tmp()
@@ -255,9 +301,10 @@ class _C11Emitter:
             if isinstance(st, SyncThreadsStmt):
                 flush_phase()
                 out.append(f"{indent}/* barrier: sync_threads() */")
-            elif isinstance(st, AssignStmt) and isinstance(st.value, BlockSumExpr):
+            elif isinstance(st, AssignStmt) and isinstance(st.value, (BlockSumExpr, BlockMaxExpr)):
                 flush_phase()
                 w = self.t.subgroup_width
+                fn = "zero_cpu_block_sum" if isinstance(st.value, BlockSumExpr) else "zero_cpu_block_max"
                 out.append(f"{indent}{{ /* workgroup reduction tree (subgroup width = {w}) */")
                 out.append(f"{indent}    float _red_in[{self.n_threads}];")
                 out.append(f"{indent}    for (uint32_t _ty = 0; _ty < {self.by}u; ++_ty) {{")
@@ -267,7 +314,7 @@ class _C11Emitter:
                 out.append(f"{indent}        }}")
                 out.append(f"{indent}    }}")
                 out.append(
-                    f"{indent}    const float _red_total = zero_cpu_block_sum(_red_in, {self.n_threads}u, {w}u);"
+                    f"{indent}    const float _red_total = {fn}(_red_in, {self.n_threads}u, {w}u);"
                 )
                 out.append(f"{indent}    for (uint32_t _lt = 0; _lt < {self.n_threads}u; ++_lt) {{")
                 out.append(f"{indent}        _v_{st.target}[_lt] = _red_total;")
@@ -331,6 +378,83 @@ def emit_c11_header(kernel: KernelIR) -> str:
             "",
         ]
     )
+
+
+_C11_BF16_FP16_HELPERS: list[str] = [
+    "static ZERO_MAYBE_UNUSED inline float zero_bf16_to_f32(uint16_t h) {",
+    "    uint32_t u = ((uint32_t)h) << 16;",
+    "    float f;",
+    "    memcpy(&f, &u, sizeof(float));",
+    "    return f;",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline uint16_t zero_f32_to_bf16(float f) {",
+    "    uint32_t u;",
+    "    memcpy(&u, &f, sizeof(uint32_t));",
+    "    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);",
+    "    uint32_t bias = 0x7fffu + ((u >> 16) & 1u);",
+    "    return (uint16_t)((u + bias) >> 16);",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline float zero_fp16_to_f32(uint16_t h) {",
+    "    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;",
+    "    uint32_t exp = (h >> 10) & 0x1fu;",
+    "    uint32_t mant = h & 0x03ffu;",
+    "    uint32_t u = 0u;",
+    "    if (exp == 0u) {",
+    "        if (mant != 0u) {",
+    "            exp = 127u - 14u;",
+    "            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp -= 1u; }",
+    "            mant &= 0x03ffu;",
+    "            u = sign | (exp << 23) | (mant << 13);",
+    "        } else {",
+    "            u = sign;",
+    "        }",
+    "    } else if (exp == 31u) {",
+    "        u = sign | 0x7f800000u | (mant << 13);",
+    "    } else {",
+    "        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);",
+    "    }",
+    "    float f;",
+    "    memcpy(&f, &u, sizeof(float));",
+    "    return f;",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline uint16_t zero_f32_to_fp16(float f) {",
+    "    uint32_t u;",
+    "    memcpy(&u, &f, sizeof(uint32_t));",
+    "    uint32_t sign = (u >> 16) & 0x8000u;",
+    "    uint32_t exp = (u >> 23) & 0xffu;",
+    "    uint32_t mant = u & 0x007fffffu;",
+    "    if (exp == 255u) return (uint16_t)(sign | 0x7c00u | (mant ? 0x0200u : 0u));",
+    "    int32_t e = (int32_t)exp - 127 + 15;",
+    "    if (e >= 31) return (uint16_t)(sign | 0x7c00u);",
+    "    if (e <= 0) {",
+    "        if (e < -10) return (uint16_t)sign;",
+    "        mant = (mant | 0x00800000u) >> (14 - e);",
+    "        return (uint16_t)(sign | ((mant + 1u) >> 1));",
+    "    }",
+    "    return (uint16_t)(sign | (((uint32_t)e) << 10) | ((mant + 0x1000u) >> 13));",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_load4_bf16(const uint16_t *p) {",
+    "    uint16_t raw[4];",
+    "    memcpy(raw, p, sizeof(raw));",
+    "    zero_f32x4 r = {zero_bf16_to_f32(raw[0]), zero_bf16_to_f32(raw[1]), zero_bf16_to_f32(raw[2]), zero_bf16_to_f32(raw[3])};",
+    "    return r;",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline void zero_store4_bf16(uint16_t *p, zero_f32x4 v) {",
+    "    uint16_t raw[4] = {zero_f32_to_bf16(v.x), zero_f32_to_bf16(v.y), zero_f32_to_bf16(v.z), zero_f32_to_bf16(v.w)};",
+    "    memcpy(p, raw, sizeof(raw));",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline zero_f32x4 zero_load4_fp16(const uint16_t *p) {",
+    "    uint16_t raw[4];",
+    "    memcpy(raw, p, sizeof(raw));",
+    "    zero_f32x4 r = {zero_fp16_to_f32(raw[0]), zero_fp16_to_f32(raw[1]), zero_fp16_to_f32(raw[2]), zero_fp16_to_f32(raw[3])};",
+    "    return r;",
+    "}",
+    "static ZERO_MAYBE_UNUSED inline void zero_store4_fp16(uint16_t *p, zero_f32x4 v) {",
+    "    uint16_t raw[4] = {zero_f32_to_fp16(v.x), zero_f32_to_fp16(v.y), zero_f32_to_fp16(v.z), zero_f32_to_fp16(v.w)};",
+    "    memcpy(p, raw, sizeof(raw));",
+    "}",
+    "",
+]
 
 
 def emit_c11_source(
@@ -414,6 +538,9 @@ def emit_c11_source(
         "",
     ]
 
+    if kernel.uses_dtype("bf16") or kernel.uses_dtype("fp16"):
+        lines.extend(_C11_BF16_FP16_HELPERS)
+
     if kernel.uses_block_sum:
         lines.extend(
             [
@@ -446,9 +573,40 @@ def emit_c11_source(
             ]
         )
 
+    if kernel.uses_block_max:
+        lines.extend(
+            [
+                "static float zero_cpu_subgroup_max(float *lanes, uint32_t w) {",
+                "    for (uint32_t delta = w >> 1; delta > 0u; delta >>= 1) {",
+                "        for (uint32_t i = 0u; i + delta < w; ++i) {",
+                "            lanes[i] = fmaxf(lanes[i], lanes[i + delta]);",
+                "        }",
+                "    }",
+                "    return lanes[0];",
+                "}",
+                "",
+                "static float zero_cpu_block_max(const float *vals, uint32_t n_threads, uint32_t w) {",
+                "    float scratch[64];",
+                "    const uint32_t n_sub = n_threads / w;",
+                "    for (uint32_t s = 0u; s < n_sub; ++s) {",
+                "        float buf[64];",
+                "        for (uint32_t lane = 0u; lane < w; ++lane) {",
+                "            buf[lane] = vals[s * w + lane];",
+                "        }",
+                "        scratch[s] = zero_cpu_subgroup_max(buf, w);",
+                "    }",
+                "    float top[64];",
+                "    for (uint32_t lane = 0u; lane < w; ++lane) {",
+                "        top[lane] = (lane < n_sub) ? scratch[lane] : -3.402823466e+38f;",
+                "    }",
+                "    return zero_cpu_subgroup_max(top, w);",
+                "}",
+                "",
+            ]
+        )
+
     lines.append(f"ZERO_EXPORT int zero_{kernel.name}_cpu({sig}) {{")
 
-    # Runtime launch checks
     for p in kernel.params:
         if isinstance(p, ScalarParam) and p.dtype == "dim":
             lines.append(f"    if ({p.name} > 2147483647ULL) return 4;")
@@ -464,10 +622,9 @@ def emit_c11_source(
                 lines.append(f"    if (!isfinite({em.expr(atom.value, thread_ctx=False)})) return 3;")
             else:
                 lines.append(f"    if (!({em.expr(atom, thread_ctx=False)})) return 4;")
-    # Byte-range non-aliasing checks (after dimension contract checks so buffer sizes are bounded)
     tensor_params = [p for p in kernel.params if isinstance(p, TensorParam)]
     for tp in tensor_params:
-        size_expr = " * ".join([_dim_c(d) for d in tp.shape] + ["4ULL"])
+        size_expr = " * ".join([_dim_c(d) for d in tp.shape] + [f"{tp.elem_bytes}ULL"])
         lines.append(f"    const uint64_t _bytes_{tp.name} = {size_expr};")
     out_tensors = [p for p in tensor_params if p.access == "Out"]
     in_tensors = [p for p in tensor_params if p.access == "In"]
@@ -492,7 +649,6 @@ def emit_c11_source(
     lines.append("    for (uint64_t _by = 0; _by < _grid_y; ++_by) {")
     lines.append("        for (uint64_t _bx = 0; _bx < _grid_x; ++_bx) {")
 
-    # Workgroup shared buffers and thread-private state arrays
     for sh in kernel.shared_allocs:
         dims = "".join(f"[{d}]" for d in sh.shape)
         lines.append(f"            float {sh.name}{dims};")

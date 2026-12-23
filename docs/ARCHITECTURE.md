@@ -1,6 +1,6 @@
 # Tbench Zero Compiler Architecture
 
-This document explains how `tbench-zero` compiles a `.zero` kernel from source text to verified CUDA, AMD ROCm HIP, and CPU C11 artifacts.
+This document explains how `tbench-zero` v0.2 compiles a `.zero` kernel from source text to verified NVIDIA CUDA, AMD ROCm HIP, Apple Silicon Metal, Vulkan SPIR-V, and CPU C11 artifacts.
 
 ---
 
@@ -20,13 +20,15 @@ This document explains how `tbench-zero` compiles a `.zero` kernel from source t
       │  - Pretty-printable via `zero inspect <file.zero>`
       ▼
   tbench_zero.verify.verify_module(mod, targets, timeout_ms)
-      │  - Runs independently per TargetSpec (cuda:sm90, cuda:sm100, hip:gfx942, cpu:c11)
+      │  - Runs independently per TargetSpec (cuda:sm90, cuda:sm100, hip:gfx942, metal:apple, vulkan:spirv, cpu:c11)
       │  - Discharges SMT obligations via Z3 (solver.py) + outward-rounded f32 intervals
       │  - Produces per-target report dicts + replayable .smt2 query strings
       ▼
   tbench_zero.codegen (ONLY invoked when verification passes)
-      ├── gpu.py  -> <kernel>.sm90.cu, <kernel>.sm100.cu, <kernel>.gfx942.hip
-      ├── c11.py  -> <kernel>.h, <kernel>.c
+      ├── gpu.py    -> <kernel>.sm90.cu, <kernel>.sm100.cu, <kernel>.gfx942.hip
+      ├── metal.py  -> <kernel>.metal (Apple Silicon MSL 3.1)
+      ├── vulkan.py -> <kernel>.comp (Vulkan GLSL 4.50 -> SPIR-V)
+      ├── c11.py    -> <kernel>.h, <kernel>.c
       └── __init__.py -> <kernel>.abi.json, <kernel>.verify.json, proofs/*.smt2
 ```
 
@@ -38,14 +40,24 @@ This document explains how `tbench-zero` compiles a `.zero` kernel from source t
 |---|---|
 | `src/tbench_zero/frontend.py` | Whitelist AST parser, type inference/checking, constant folding, `requires(...)` extraction |
 | `src/tbench_zero/ir.py` | Typed immutable IR dataclasses and deterministic IR pretty-printer |
-| `src/tbench_zero/targets.py` | Target definitions (`cuda:sm90`, `cuda:sm100`, `hip:gfx942`, `cpu:c11`) and `--target` resolver |
+| `src/tbench_zero/targets.py` | Target definitions (`cuda:sm90`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`) and `--target` resolver |
 | `src/tbench_zero/verify/solver.py` | Z3 wrapper, timeout enforcement, SMT-LIB2 export, and minimal counterexample extraction |
 | `src/tbench_zero/verify/verifier.py` | All 6 verification passes, outward-rounded binary32 interval engine, 2-thread uniformity & phase race checker |
 | `src/tbench_zero/codegen/gpu.py` | Standalone CUDA C++17 and AMD ROCm HIP C++17 kernel + `extern "C"` validator/launcher emission |
+| `src/tbench_zero/codegen/metal.py` | Standalone Apple Silicon MSL 3.1 compute shader emitter (`simd_sum`/`simd_max`, `threadgroup`) |
+| `src/tbench_zero/codegen/vulkan.py` | Standalone Vulkan GLSL 4.50 compute shader emitter (`std430`, `push_constant`, SPIR-V compatible) |
 | `src/tbench_zero/codegen/c11.py` | Portable phase-based CPU C11 simulator + `extern "C"` header emission (compiles clean under `-Wall -Wextra -Werror`) |
+| `src/tbench_zero/bindings.py` | Auto-generator for PyTorch CUDA/ROCm C++ extensions, Rust FFI, and Go `cgo` (`zero bind`) |
+| `src/tbench_zero/autodiff.py` | Symbolic reverse-mode autodiff emitting Z3-verifiable `.zero` backward kernels (`zero grad`) |
+| `src/tbench_zero/dist.py` | Heterogeneous multi-vendor fleet planner, TCP weighted All-Reduce server, and DiLoCo optimizer (`zero plan`) |
+| `src/tbench_zero/lsp.py` | JSON-RPC Language Server Protocol server for VS Code / Cursor (`zero lsp`) |
+| `src/tbench_zero/bench.py` | Reproducible benchmark harness (`zero bench`) |
+| `src/tbench_zero/eval_sdk.py` | RLVR proof-oracle evaluation SDK (`zero eval`) |
+| `src/tbench_zero/pkg.py` | Proof-carrying SHA-256 + live Z3 `.smt2` replay bundle packager/verifier (`zero pkg`) |
+| `runtime/zero_tensor.{h,c}` | Zero-dependency 16-byte aligned C11 `f32`/`bf16`/`fp16` tensor runtime |
 | `src/tbench_zero/interpreter.py` | Native C11 shared-library build/loader (`gcc`/`clang`/`zig cc`/`cl`) + pure-Python fallback binary32 simulator |
 | `src/tbench_zero/diagnostics.py` | Source-span rendering with error codes, context metadata, and counterexample formatting |
-| `src/tbench_zero/cli.py` | `zero inspect`, `zero check`, `zero build`, and `zero test` commands |
+| `src/tbench_zero/cli.py` | All 11 CLI subcommands (`inspect`, `check`, `build`, `test`, `bind`, `grad`, `plan`, `bench`, `eval`, `lsp`, `pkg`) |
 
 ---
 

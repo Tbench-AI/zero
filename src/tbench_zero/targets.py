@@ -1,4 +1,4 @@
-"""Hardware target profiles for NVIDIA CUDA, AMD ROCm HIP, and portable CPU C11."""
+"""Hardware target profiles for NVIDIA CUDA, AMD ROCm HIP, Apple Metal, Vulkan SPIR-V, and CPU C11."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 @dataclass(frozen=True)
 class TargetSpec:
     id: str
-    backend: str  # "cuda" | "hip" | "cpu"
+    backend: str  # "cuda" | "hip" | "metal" | "vulkan" | "cpu"
     architecture: str
     subgroup_width: int
     static_shared_limit: int
@@ -61,6 +61,26 @@ TARGETS: dict[str, TargetSpec] = {
         file_suffix=".gfx942.hip",
         description="AMD Instinct MI300X (ROCm HIP C++17, 64-lane CDNA3 wavefront, 64 KiB LDS)",
     ),
+    "metal:apple": TargetSpec(
+        id="metal:apple",
+        backend="metal",
+        architecture="apple_gpu",
+        subgroup_width=32,
+        static_shared_limit=32768,
+        max_threads_per_block=1024,
+        file_suffix=".metal",
+        description="Apple Silicon GPU (Metal Shading Language 3.1, 32-lane simdgroup, 32 KiB threadgroup memory)",
+    ),
+    "vulkan:spirv": TargetSpec(
+        id="vulkan:spirv",
+        backend="vulkan",
+        architecture="glsl450",
+        subgroup_width=32,
+        static_shared_limit=32768,
+        max_threads_per_block=1024,
+        file_suffix=".comp",
+        description="Portable Vulkan Compute Shader (GLSL 4.50 -> SPIR-V, subgroup arithmetic, 32 KiB shared memory)",
+    ),
     "cpu:c11": TargetSpec(
         id="cpu:c11",
         backend="cpu",
@@ -73,7 +93,14 @@ TARGETS: dict[str, TargetSpec] = {
     ),
 }
 
-DEFAULT_ALL_TARGETS: tuple[str, ...] = ("cuda:sm90", "cuda:sm100", "hip:gfx942", "cpu:c11")
+DEFAULT_ALL_TARGETS: tuple[str, ...] = (
+    "cuda:sm90",
+    "cuda:sm100",
+    "hip:gfx942",
+    "metal:apple",
+    "vulkan:spirv",
+    "cpu:c11",
+)
 
 
 def resolve_targets(spec: str | list[str], *, cpu_subgroup: int | None = None) -> list[TargetSpec]:
@@ -95,6 +122,12 @@ def resolve_targets(spec: str | list[str], *, cpu_subgroup: int | None = None) -
             elif name in ("hip", "rocm"):
                 if "hip:gfx942" not in expanded:
                     expanded.append("hip:gfx942")
+            elif name in ("metal", "apple", "msl"):
+                if "metal:apple" not in expanded:
+                    expanded.append("metal:apple")
+            elif name in ("vulkan", "spirv", "glsl"):
+                if "vulkan:spirv" not in expanded:
+                    expanded.append("vulkan:spirv")
             elif name in ("cpu", "c11"):
                 if "cpu:c11" not in expanded:
                     expanded.append("cpu:c11")
