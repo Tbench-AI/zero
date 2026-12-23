@@ -203,7 +203,7 @@ jobs:
         run: |
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             native/zeroc.c native/zero_lexer_parser.c native/zero_verify_native.c native/zero_codegen_native.c \
-            -o native/zeroc -ldl -lm
+            -o native/zeroc -ldl -lm -lstdc++
           ./native/zeroc version
       - name: Verify negative counterexamples (Z1001/Z1401) and positive 6-target check natively
         env:
