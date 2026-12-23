@@ -164,41 +164,51 @@ Aliases accepted by `--target`: `all`, `cuda`, `hip`, `rocm`, `metal`, `apple`, 
 
 ---
 
-## Stage-1 Native Zero (`native/zeroc` — Zero Python Runtime)
+## Stage-2 Native Zero (`native/zeroc` — Zero Python Runtime + Zero-in-Zero Bootstrap)
 
 Zero is a **two-tier native language** in a single `.zero` file:
-- **Tier 1 — Zero Host Language (`fn`, `struct`, `let`/`var`, `for`/`while`/`if`, native 16-byte aligned tensors, `launch`):** Compiles directly to standalone native OS executables with zero Python interpreter, zero GIL, and zero GC pauses.
-- **Tier 2 — Verified `@kernel` Subset:** Formally proved via `libz3` and compiled to NVIDIA CUDA, AMD ROCm HIP, Apple Metal, Vulkan SPIR-V, and portable C11.
+- **Tier 1 — Zero Host Language (`fn`, `struct`, `let`/`var`, `for`/`while`/`if`/`break`/`continue`, native 16-byte aligned tensors, `StrBuf`, `IVec`, file/CLI I/O, `launch`):** Compiles directly to standalone native OS executables with zero Python interpreter, zero GIL, and zero GC pauses.
+- **Tier 2 — Verified `@kernel` Subset:** Formally proved via dynamic `libz3` across all 5 verification passes (`Z1001`–`Z1501`: global/shared bounds, 16-byte alignment, integer safety, barrier uniformity, shared-memory race freedom, and outward-rounded IEEE-754 `f32` intervals) and compiled natively via `zeroc build` to **NVIDIA CUDA** (`.sm90.cu`, `.sm100.cu`), **AMD ROCm HIP** (`.gfx942.hip`), **Apple Metal** (`.metal`), **Vulkan SPIR-V** (`.comp`), and **portable C11** (`.c`/`.h`).
 
-Build and run the standalone native C11 compiler (`native/zeroc`, links `libz3` dynamically at runtime with zero Python):
+Build and run the standalone native C11 compiler (`native/zeroc`, links `libz3` dynamically with zero Python):
 
 ```bash
-# Build standalone native compiler (Linux/macOS; on Windows use zig cc / gcc)
+# Build standalone native compiler (Linux/macOS; on Windows use gcc / clang / zig cc)
 cc -std=c11 -O2 -Wall -Wextra -Werror \
   native/zeroc.c native/zero_lexer_parser.c native/zero_verify_native.c native/zero_codegen_native.c \
   -o native/zeroc -ldl -lm
 
-# Verify kernels directly against libz3 (no Python)
+# 1. Catch all 5 bug classes natively via libz3 (no Python)
 ./native/zeroc version
-./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
-./native/zeroc check kernels/softmax.zero --target all
+./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90       # Z1001
+./native/zeroc check examples/unsafe_barrier.zero --target cuda:sm90      # Z1401
+./native/zeroc check examples/unsafe_epsilon.zero --target cuda:sm90      # Z1301
+./native/zeroc check examples/unsafe_exp_overflow.zero --target cuda:sm90 # Z1302
 
-# Compile & run standalone Zero programs (Tier-1 fn + Tier-2 @kernel + Zero-in-Zero lexer)
+# 2. Verify & emit full CUDA, HIP, Metal, Vulkan SPIR-V, and C11 directly from native zeroc
+./native/zeroc build kernels/flash_attn.zero --target all --out native_dist
+./native/zeroc build kernels/add_rms_bf16.zero --target all --out native_dist
+
+# 3. Compile & run standalone native Zero programs + Stage-2 Zero-in-Zero Compiler Bootstrap
 ./native/zeroc run examples/native_ai_app.zero
 ./native/zeroc run examples/selfhost_lexer.zero
+./native/zeroc compile examples/selfhost_compiler.zero -o native/selfhost_zc
+./native/selfhost_zc
+./native/selfhost_zc examples/bootstrap_target.zero /tmp/bootstrapped.c
+cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/bootstrapped.c -o /tmp/bootstrapped && /tmp/bootstrapped
 ```
 
 ---
 
 ## Verification & CI Honesty
 
-Every push runs live GitHub Actions CI across **5 real native vendor compilers + Stage-1 native `zeroc`**:
-- **Stage-1 Native `zeroc` Compiler (`native-zeroc-compiler`):** Built with Clang ASan/UBSan (`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`), dynamically loading `libz3.so` with zero Python, proving negative counterexamples (`Z1001`/`Z1401`), verifying kernels across all 6 targets, and compiling & executing `examples/native_ai_app.zero` and `examples/selfhost_lexer.zero` natively.
+Every push runs live GitHub Actions CI across **5 real native vendor compilers compiling BOTH Stage-0 Python AND Stage-2 Native `zeroc` outputs**:
+- **Stage-2 Native `zeroc` Compiler + Zero-in-Zero Bootstrap (`native-zeroc-compiler`):** Built with Clang ASan/UBSan (`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`), dynamically loading `libz3.so` with zero Python, proving all negative counterexamples (`Z1001`, `Z1401`, `Z1301`, `Z1302`, `Z1402`, multiplicative loop widening), building all 10 LLM kernels across all 6 hardware targets (`70` native files), and executing the Zero-in-Zero bootstrap (`examples/selfhost_compiler.zero` compiling `examples/bootstrap_target.zero` -> strict C11 -> verified native output `55 55`).
 - **Python 3.11 / 3.12 / 3.13** on `ubuntu-latest` and `windows-latest` (`compileall -W error::SyntaxWarning` + full unit, ecosystem, and adversarial soundness regression suites).
-- **NVIDIA CUDA compilation** using real `nvcc` inside `nvidia/cuda:12.8.0-devel-ubuntu22.04` targeting `-arch=sm_90` and `-arch=sm_100` for all 10 kernels.
-- **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` for all 10 kernels.
-- **Apple Silicon Metal compilation** using real `xcrun -sdk macosx metal -std=metal3.1` on `macos-latest` for all 10 kernels.
-- **Vulkan SPIR-V compilation** using real Khronos `glslangValidator -V` compiling all 10 `.comp` shaders to `.spv` binaries.
+- **NVIDIA CUDA compilation** using real `nvcc` inside `nvidia/cuda:12.8.0-devel-ubuntu22.04` targeting `-arch=sm_90` and `-arch=sm_100` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted kernels (40 `.o` objects).
+- **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted kernels (20 `.o` objects).
+- **Apple Silicon Metal compilation** using real `xcrun -sdk macosx metal -std=metal3.1` on `macos-latest` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted shaders (20 `.air` shaders).
+- **Vulkan SPIR-V compilation** using real Khronos `glslangValidator -V` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted `.comp` shaders (20 `.spv` binaries).
 - **CPU C11 native execution** with GCC differential tests (`subgroup=32` & `64`) plus Clang `-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined` (ASan/UBSan) across generated kernels and `runtime/zero_tensor.c`.
 
 We do **not** publish synthetic or unmeasured GPU hardware speedups. Live H100/B200/MI300X runtime benchmarks are tracked in [Issue #2](https://github.com/Tbench-AI/zero/issues/2).

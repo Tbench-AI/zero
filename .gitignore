@@ -9,6 +9,10 @@ dist/
 uv.lock
 native/zeroc
 native/zeroc.exe
+native/selfhost_zc
+native/selfhost_zc.exe
+native_dist*/
+native_boot*/
 *.zero_gen.c
 *.zero_bin
 *.zero_bin.exe

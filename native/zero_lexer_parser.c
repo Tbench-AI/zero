@@ -57,6 +57,8 @@ typedef enum {
     TOK_KW_FOR,
     TOK_KW_IN,
     TOK_KW_WHILE,
+    TOK_KW_BREAK,
+    TOK_KW_CONTINUE,
     TOK_KW_RETURN,
     TOK_KW_LAUNCH,
     TOK_KW_AND,
@@ -104,6 +106,8 @@ static zc_tok_kind_t lookup_kw(const char *s) {
     if (strcmp(s, "for") == 0) return TOK_KW_FOR;
     if (strcmp(s, "in") == 0) return TOK_KW_IN;
     if (strcmp(s, "while") == 0) return TOK_KW_WHILE;
+    if (strcmp(s, "break") == 0) return TOK_KW_BREAK;
+    if (strcmp(s, "continue") == 0) return TOK_KW_CONTINUE;
     if (strcmp(s, "return") == 0) return TOK_KW_RETURN;
     if (strcmp(s, "launch") == 0) return TOK_KW_LAUNCH;
     if (strcmp(s, "and") == 0) return TOK_KW_AND;
@@ -344,11 +348,11 @@ static bool tokenize(const char *src, zc_tok_vec_t *out, char *err_buf, size_t e
 void zc_module_init(zc_module_t *mod, const char *filename) {
     memset(mod, 0, sizeof(*mod));
     snprintf(mod->filename, sizeof(mod->filename), "%s", filename ? filename : "<memory>");
-    mod->expr_cap = 4096;
+    mod->expr_cap = 16384;
     mod->expr_pool = (zc_expr_t *)calloc((size_t)mod->expr_cap, sizeof(zc_expr_t));
-    mod->stmt_cap = 2048;
+    mod->stmt_cap = 8192;
     mod->stmt_pool = (zc_stmt_t *)calloc((size_t)mod->stmt_cap, sizeof(zc_stmt_t));
-    mod->stmt_ptr_cap = 4096;
+    mod->stmt_ptr_cap = 16384;
     mod->stmt_ptr_pool = (zc_stmt_t **)calloc((size_t)mod->stmt_ptr_cap, sizeof(zc_stmt_t *));
 }
 
@@ -479,6 +483,15 @@ static bool eval_const_expr(const zc_module_t *m, const zc_expr_t *e, int64_t *o
     return false;
 }
 
+static void zc_copy_str(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 static bool parse_type_name(zc_parser_t *p, zc_type_t *out_ty, char *struct_name, size_t sn_cap) {
     if (struct_name && sn_cap > 0) struct_name[0] = '\0';
     zc_tok_t *t = peek(p);
@@ -493,12 +506,14 @@ static bool parse_type_name(zc_parser_t *p, zc_type_t *out_ty, char *struct_name
     if (strcmp(t->text, "f32") == 0) { *out_ty = ZTY_F32; return true; }
     if (strcmp(t->text, "bool") == 0) { *out_ty = ZTY_BOOL; return true; }
     if (strcmp(t->text, "str") == 0) { *out_ty = ZTY_STR; return true; }
+    if (strcmp(t->text, "StrBuf") == 0) { *out_ty = ZTY_STRBUF; return true; }
+    if (strcmp(t->text, "IVec") == 0) { *out_ty = ZTY_IVEC; return true; }
     if (strcmp(t->text, "void") == 0) { *out_ty = ZTY_VOID; return true; }
     if (strcmp(t->text, "Tensor") == 0 || strcmp(t->text, "TensorF32") == 0) { *out_ty = ZTY_TENSOR_F32; return true; }
     if (strcmp(t->text, "TensorBF16") == 0) { *out_ty = ZTY_TENSOR_BF16; return true; }
     if (strcmp(t->text, "TensorFP16") == 0) { *out_ty = ZTY_TENSOR_FP16; return true; }
     *out_ty = ZTY_STRUCT;
-    if (struct_name && sn_cap > 0) snprintf(struct_name, sn_cap, "%s", t->text);
+    if (struct_name && sn_cap > 0) zc_copy_str(struct_name, sn_cap, t->text);
     return true;
 }
 
@@ -539,7 +554,7 @@ static zc_expr_t *parse_primary(zc_parser_t *p) {
         if (!expect(p, TOK_LPAREN, "'('")) return NULL;
         zc_expr_t *e = alloc_expr(p->mod, ZEX_LAUNCH, t->line, t->col);
         if (!e) return NULL;
-        snprintf(e->name, sizeof(e->name), "%s", kname->text);
+        zc_copy_str(e->name, sizeof(e->name), kname->text);
         while (!p->has_err && peek(p)->kind != TOK_RPAREN && peek(p)->kind != TOK_EOF) {
             if (e->n_args >= ZC_MAX_ARGS) { p_error(p, peek(p), "too many launch arguments"); return NULL; }
             e->args[e->n_args++] = parse_expr(p);
@@ -552,7 +567,7 @@ static zc_expr_t *parse_primary(zc_parser_t *p) {
     if (t->kind == TOK_IDENT) {
         advance(p);
         zc_expr_t *e = alloc_expr(p->mod, ZEX_VAR, t->line, t->col);
-        if (e) snprintf(e->name, sizeof(e->name), "%s", t->text);
+        if (e) zc_copy_str(e->name, sizeof(e->name), t->text);
         return e;
     }
     if (t->kind == TOK_LPAREN) {
@@ -576,6 +591,7 @@ static zc_expr_t *parse_postfix(zc_parser_t *p) {
             if (p->cur_kernel) {
                 if (strcmp(call->name, "block_sum") == 0) p->cur_kernel->uses_block_sum = true;
                 if (strcmp(call->name, "block_max") == 0) p->cur_kernel->uses_block_max = true;
+                if (strcmp(call->name, "load4") == 0 || strcmp(call->name, "store4") == 0) p->cur_kernel->uses_vec4 = true;
             }
             while (!p->has_err && peek(p)->kind != TOK_RPAREN && peek(p)->kind != TOK_EOF) {
                 if (call->n_args >= ZC_MAX_ARGS) { p_error(p, peek(p), "too many call arguments"); return NULL; }
@@ -610,7 +626,7 @@ static zc_expr_t *parse_postfix(zc_parser_t *p) {
             zc_expr_t *fe = alloc_expr(p->mod, ZEX_FIELD, dt->line, dt->col);
             if (!fe) return NULL;
             fe->lhs = e;
-            snprintf(fe->name, sizeof(fe->name), "%s", fld->text);
+            zc_copy_str(fe->name, sizeof(fe->name), fld->text);
             e = fe;
         } else {
             break;
@@ -641,7 +657,7 @@ static zc_expr_t *parse_mul(zc_parser_t *p) {
         zc_expr_t *rhs = parse_unary(p);
         zc_expr_t *b = alloc_expr(p->mod, ZEX_BINOP, op->line, op->col);
         if (!b) return NULL;
-        snprintf(b->op, sizeof(b->op), "%s", op->text);
+        zc_copy_str(b->op, sizeof(b->op), op->text);
         b->lhs = lhs;
         b->rhs = rhs;
         lhs = b;
@@ -656,7 +672,7 @@ static zc_expr_t *parse_add(zc_parser_t *p) {
         zc_expr_t *rhs = parse_mul(p);
         zc_expr_t *b = alloc_expr(p->mod, ZEX_BINOP, op->line, op->col);
         if (!b) return NULL;
-        snprintf(b->op, sizeof(b->op), "%s", op->text);
+        zc_copy_str(b->op, sizeof(b->op), op->text);
         b->lhs = lhs;
         b->rhs = rhs;
         lhs = b;
@@ -678,7 +694,7 @@ static zc_expr_t *parse_cmp(zc_parser_t *p) {
         zc_expr_t *rhs = parse_add(p);
         zc_expr_t *cmp = alloc_expr(p->mod, ZEX_BINOP, op->line, op->col);
         if (!cmp) return NULL;
-        snprintf(cmp->op, sizeof(cmp->op), "%s", op->text);
+        zc_copy_str(cmp->op, sizeof(cmp->op), op->text);
         cmp->lhs = cur_l;
         cmp->rhs = rhs;
         if (!acc) {
@@ -754,7 +770,7 @@ static zc_stmt_t *parse_stmt(zc_parser_t *p) {
         advance(p);
         zc_stmt_t *st = alloc_stmt(p->mod, is_let ? ZST_LET : ZST_VAR, t->line, t->col);
         if (!st) return NULL;
-        snprintf(st->name, sizeof(st->name), "%s", nm->text);
+        zc_copy_str(st->name, sizeof(st->name), nm->text);
         if (peek(p)->kind == TOK_COLON) {
             advance(p);
             st->has_decl_ty = true;
@@ -806,6 +822,20 @@ static zc_stmt_t *parse_stmt(zc_parser_t *p) {
         return st;
     }
 
+    if (t->kind == TOK_KW_BREAK) {
+        advance(p);
+        zc_stmt_t *st = alloc_stmt(p->mod, ZST_BREAK, t->line, t->col);
+        skip_newlines(p);
+        return st;
+    }
+
+    if (t->kind == TOK_KW_CONTINUE) {
+        advance(p);
+        zc_stmt_t *st = alloc_stmt(p->mod, ZST_CONTINUE, t->line, t->col);
+        skip_newlines(p);
+        return st;
+    }
+
     if (t->kind == TOK_KW_WHILE) {
         advance(p);
         zc_stmt_t *st = alloc_stmt(p->mod, ZST_WHILE, t->line, t->col);
@@ -840,7 +870,7 @@ static zc_stmt_t *parse_stmt(zc_parser_t *p) {
         if (!expect(p, TOK_COLON, "':'")) return NULL;
         zc_stmt_t *st = alloc_stmt(p->mod, ZST_FOR, t->line, t->col);
         if (!st) return NULL;
-        snprintf(st->name, sizeof(st->name), "%s", lv->text);
+        zc_copy_str(st->name, sizeof(st->name), lv->text);
         if (nr == 1) {
             st->start = alloc_expr(p->mod, ZEX_INT, t->line, t->col);
             st->start->ival = 0;
@@ -954,7 +984,7 @@ static bool parse_kernel_param(zc_parser_t *p, zc_param_t *out) {
     memset(out, 0, sizeof(*out));
     zc_tok_t *nm = peek(p);
     if (nm->kind != TOK_IDENT) { p_error(p, nm, "expected parameter name"); return false; }
-    snprintf(out->name, sizeof(out->name), "%s", nm->text);
+    zc_copy_str(out->name, sizeof(out->name), nm->text);
     out->line = nm->line;
     advance(p);
     if (!expect(p, TOK_COLON, "':'")) return false;
@@ -966,8 +996,8 @@ static bool parse_kernel_param(zc_parser_t *p, zc_param_t *out) {
         zc_tok_t *dt = peek(p);
         if (dt->kind != TOK_IDENT) { p_error(p, dt, "expected tensor element dtype"); return false; }
         if (strcmp(dt->text, "f32") == 0) out->ty = ZTY_TENSOR_F32;
-        else if (strcmp(dt->text, "bf16") == 0) out->ty = ZTY_TENSOR_BF16;
-        else if (strcmp(dt->text, "fp16") == 0) out->ty = ZTY_TENSOR_FP16;
+        else if (strcmp(dt->text, "bf16") == 0) { out->ty = ZTY_TENSOR_BF16; if (p->cur_kernel) p->cur_kernel->uses_bf16 = true; }
+        else if (strcmp(dt->text, "fp16") == 0) { out->ty = ZTY_TENSOR_FP16; if (p->cur_kernel) p->cur_kernel->uses_fp16 = true; }
         else { p_error(p, dt, "unsupported tensor dtype '%s'", dt->text); return false; }
         advance(p);
         while (!p->has_err && peek(p)->kind == TOK_COMMA) {
@@ -986,7 +1016,7 @@ static bool parse_kernel_param(zc_parser_t *p, zc_param_t *out) {
                     dr->const_val = cv;
                 } else {
                     dr->is_const = false;
-                    snprintf(dr->name, sizeof(dr->name), "%s", d->text);
+                    zc_copy_str(dr->name, sizeof(dr->name), d->text);
                 }
                 advance(p);
             } else {
@@ -1051,7 +1081,7 @@ static bool parse_kernel_def(zc_parser_t *p) {
     if (!expect(p, TOK_KW_DEF, "'def'")) return false;
     zc_tok_t *knm = peek(p);
     if (knm->kind != TOK_IDENT) { p_error(p, knm, "expected kernel name"); return false; }
-    snprintf(k->name, sizeof(k->name), "%s", knm->text);
+    zc_copy_str(k->name, sizeof(k->name), knm->text);
     k->line = knm->line;
     advance(p);
     if (!expect(p, TOK_LPAREN, "'('")) return false;
@@ -1090,7 +1120,7 @@ static bool parse_fn_def(zc_parser_t *p) {
     expect(p, TOK_KW_FN, "'fn'");
     zc_tok_t *nm = peek(p);
     if (nm->kind != TOK_IDENT) { p_error(p, nm, "expected function name"); return false; }
-    snprintf(fn->name, sizeof(fn->name), "%s", nm->text);
+    zc_copy_str(fn->name, sizeof(fn->name), nm->text);
     fn->line = nm->line;
     advance(p);
     if (!expect(p, TOK_LPAREN, "'('")) return false;
@@ -1118,7 +1148,7 @@ static bool parse_struct_def(zc_parser_t *p) {
     expect(p, TOK_KW_STRUCT, "'struct'");
     zc_tok_t *nm = peek(p);
     if (nm->kind != TOK_IDENT) { p_error(p, nm, "expected struct name"); return false; }
-    snprintf(st->name, sizeof(st->name), "%s", nm->text);
+    zc_copy_str(st->name, sizeof(st->name), nm->text);
     st->line = nm->line;
     advance(p);
     if (!expect(p, TOK_COLON, "':'")) return false;
@@ -1134,7 +1164,7 @@ static bool parse_struct_def(zc_parser_t *p) {
         if (!expect(p, TOK_COLON, "':'")) return false;
         zc_type_t fty = ZTY_VOID;
         parse_type_name(p, &fty, NULL, 0);
-        snprintf(st->field_names[st->n_fields], ZC_MAX_NAME, "%s", fnm->text);
+        zc_copy_str(st->field_names[st->n_fields], ZC_MAX_NAME, fnm->text);
         st->field_types[st->n_fields] = fty;
         st->n_fields++;
         skip_newlines(p);
@@ -1186,7 +1216,7 @@ bool zc_parse_source(const char *src, zc_module_t *mod, char *err_buf, size_t er
                 break;
             }
             if (mod->n_consts < ZC_MAX_CONSTS) {
-                snprintf(mod->consts[mod->n_consts].name, ZC_MAX_NAME, "%s", cnm->text);
+                zc_copy_str(mod->consts[mod->n_consts].name, ZC_MAX_NAME, cnm->text);
                 mod->consts[mod->n_consts].value = cval;
                 mod->consts[mod->n_consts].line = cnm->line;
                 mod->n_consts++;

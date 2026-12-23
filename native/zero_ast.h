@@ -1,7 +1,8 @@
 /*
- * Tbench Zero — Native Stage-1 Compiler AST & IR Definitions
+ * Tbench Zero — Native Stage-2 Compiler AST & IR Definitions
  * Supports BOTH:
- *   - Tier 1: Zero Host Language (`fn`, `struct`, `let`, `var`, `for`, `while`, `launch`, native tensors)
+ *   - Tier 1: Zero Host Language (`fn`, `struct`, `let`, `var`, `for`, `while`, `break`, `continue`,
+ *             `launch`, native tensors, `StrBuf`, `IVec`, file/CLI I/O)
  *   - Tier 2: Verified `@kernel` Accelerator Subset (Z3-proved CUDA/HIP/Metal/Vulkan/C11)
  *
  * Licensed under the Apache License, Version 2.0.
@@ -16,16 +17,16 @@
 #include <stdio.h>
 
 #define ZC_MAX_NAME      64
-#define ZC_MAX_STR       256
+#define ZC_MAX_STR       1024
 #define ZC_MAX_PARAMS    24
 #define ZC_MAX_DIMS      4
 #define ZC_MAX_ARGS      24
-#define ZC_MAX_STMTS     256
+#define ZC_MAX_STMTS     512
 #define ZC_MAX_CONSTS    64
 #define ZC_MAX_STRUCTS   32
 #define ZC_MAX_FIELDS    16
 #define ZC_MAX_KERNELS   32
-#define ZC_MAX_FUNCS     64
+#define ZC_MAX_FUNCS     128
 #define ZC_MAX_SHARED    16
 #define ZC_MAX_REQUIRES  32
 
@@ -37,6 +38,8 @@ typedef enum {
     ZTY_F32,
     ZTY_BOOL,
     ZTY_STR,
+    ZTY_STRBUF,
+    ZTY_IVEC,
     ZTY_TENSOR_F32,
     ZTY_TENSOR_BF16,
     ZTY_TENSOR_FP16,
@@ -105,6 +108,8 @@ typedef enum {
     ZST_IF,
     ZST_FOR,
     ZST_WHILE,
+    ZST_BREAK,
+    ZST_CONTINUE,
     ZST_SHARED,
     ZST_REQUIRES,
 } zc_stmt_kind_t;
@@ -178,6 +183,9 @@ typedef struct {
     int n_body;
     bool uses_block_sum;
     bool uses_block_max;
+    bool uses_bf16;
+    bool uses_fp16;
+    bool uses_vec4;
 } zc_kernel_t;
 
 typedef struct {
@@ -243,6 +251,8 @@ bool zc_verify_module_native(
 
 /* Native codegen API (zero_codegen_native.c) */
 bool zc_emit_standalone_c11(const zc_module_t *mod, FILE *out, int cpu_subgroup);
+bool zc_emit_kernel_c11_header(const zc_module_t *mod, const zc_kernel_t *k, FILE *out);
+bool zc_emit_kernel_c11_source(const zc_module_t *mod, const zc_kernel_t *k, FILE *out, int cpu_subgroup);
 bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_target_t *t, FILE *out);
 bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc_target_t *t, FILE *out);
 bool zc_emit_kernel_vulkan(const zc_module_t *mod, const zc_kernel_t *k, const zc_target_t *t, FILE *out);

@@ -1,0 +1,32 @@
+# Stage-2 Bootstrap Target: compiled directly by `examples/selfhost_compiler.zero`
+# (a Zero compiler written in Zero itself, compiled natively by `native/zeroc` with zero Python!).
+
+fn fib(n: i64) -> i64:
+    if n <= 1:
+        return n
+    var a = 0
+    var b = 1
+    var i = 2
+    while i <= n:
+        let next = a + b
+        a = b
+        b = next
+        i = i + 1
+    return b
+
+fn sum_to(n: i64) -> i64:
+    var acc = 0
+    var k = 1
+    while k <= n:
+        acc = acc + k
+        k = k + 1
+    return acc
+
+fn main() -> i32:
+    let f10 = fib(10)
+    let s10 = sum_to(10)
+    assert(f10 == 55)
+    assert(s10 == 55)
+    print(f10)
+    print(s10)
+    return 0

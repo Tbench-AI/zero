@@ -42,6 +42,86 @@ jobs:
           name: zero-generated-sources
           path: dist_build/
 
+  native-zeroc-compiler:
+    name: Stage-2 Native Zero Compiler (zeroc C11 + libz3 + Zero-in-Zero Bootstrap, zero Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and native libz3 (zero Python required)
+        run: sudo apt-get update && sudo apt-get install -y clang libz3-4 libz3-dev
+      - name: Build zeroc under Clang ASan/UBSan (-std=c11 -Wall -Wextra -Werror)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            native/zeroc.c native/zero_lexer_parser.c native/zero_verify_native.c native/zero_codegen_native.c \
+            -o native/zeroc -ldl -lm -lstdc++
+          ./native/zeroc version
+      - name: Verify all negative counterexamples natively (Z1001, Z1401, Z1301, Z1302, Z1402, non-additive loop)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          ! ./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
+          ! ./native/zeroc check examples/unsafe_barrier.zero --target cuda:sm90
+          ! ./native/zeroc check examples/unsafe_epsilon.zero --target cuda:sm90
+          ! ./native/zeroc check examples/unsafe_exp_overflow.zero --target cuda:sm90
+          cat <<'EOF' > /tmp/neg_race.zero
+          T: const = 16
+          @kernel(grid=(1,), block=(T,))
+          def race_test(x: In[f32, T], y: Out[f32, T]):
+              requires(bounded(x, 1.0))
+              s = shared(f32, T)
+              t = tid(0)
+              s[t] = x[t]
+              y[t] = s[(t + 1) % T]
+          EOF
+          ! ./native/zeroc check /tmp/neg_race.zero --target cuda:sm90
+          cat <<'EOF' > /tmp/neg_mulloop.zero
+          T: const = 64
+          @kernel(grid=(1,), block=(T,))
+          def mul_loop_test(x: In[f32, T], y: Out[f32, T]):
+              requires(bounded(x, 2.0))
+              t = tid(0)
+              v = 1.0
+              for k in range(0, 100, 1):
+                  v = v * 2.0
+              y[t] = exp(v)
+          EOF
+          ! ./native/zeroc check /tmp/neg_mulloop.zero --target cuda:sm90
+      - name: Verify and build all 10 LLM kernels across all 6 hardware targets natively (zero Python)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          mkdir -p native_dist_build
+          for k in kernels/*.zero; do
+            echo "=== Native zeroc build: $k ==="
+            ./native/zeroc build "$k" --target all --out native_dist_build
+          done
+          ls -lh native_dist_build/
+          for cfile in native_dist_build/*.c; do
+            echo "Clang ASan/UBSan C11 check: $cfile"
+            clang -std=c11 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined \
+              -Inative_dist_build -c "$cfile" -o "${cfile%.c}.o"
+          done
+      - name: Run Tier-1/Tier-2 native apps + Stage-2 Zero-in-Zero Compiler Bootstrap
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          ./native/zeroc run examples/native_ai_app.zero --cc clang --runtime runtime
+          ./native/zeroc run examples/selfhost_lexer.zero --cc clang --runtime runtime
+          ./native/zeroc compile examples/selfhost_compiler.zero -o /tmp/selfhost_zc --cc clang --runtime runtime
+          /tmp/selfhost_zc
+          /tmp/selfhost_zc examples/bootstrap_target.zero /tmp/bootstrapped.c
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined /tmp/bootstrapped.c -o /tmp/bootstrapped_bin
+          OUT=$(/tmp/bootstrapped_bin)
+          echo "$OUT"
+          test "$(echo "$OUT" | tr '\n' ' ' | xargs)" = "55 55"
+      - name: Upload native zeroc-emitted GPU sources for all 4 real vendor compiler jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-zero-generated-sources
+          path: native_dist_build/
+
   cpu-c11-sanitizers:
     name: CPU C11 GCC + Clang ASan/UBSan + Tensor Runtime
     needs: verify-and-unit
@@ -110,8 +190,8 @@ jobs:
           ./san_build/rt_harness
 
   cuda-compile:
-    name: NVIDIA CUDA Compile (sm_90 H100 & sm_100 B200)
-    needs: verify-and-unit
+    name: NVIDIA CUDA Compile (sm_90 H100 & sm_100 B200, Python + Native zeroc)
+    needs: [verify-and-unit, native-zeroc-compiler]
     runs-on: ubuntu-latest
     container:
       image: nvidia/cuda:12.8.0-devel-ubuntu22.04
@@ -120,22 +200,29 @@ jobs:
         with:
           name: zero-generated-sources
           path: dist_build
-      - name: Compile all 10 CUDA kernels for Hopper (sm_90) and Blackwell (sm_100)
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-zero-generated-sources
+          path: native_dist_build
+      - name: Compile all 10 CUDA kernels (both Stage-0 Python and Stage-2 native zeroc) for sm_90 and sm_100
         run: |
           nvcc --version
-          for f in dist_build/*.sm90.cu; do
-            echo "nvcc sm_90: $f"
-            nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
+          for dir in dist_build native_dist_build; do
+            echo "=== CUDA compiling $dir ==="
+            for f in "$dir"/*.sm90.cu; do
+              echo "nvcc sm_90: $f"
+              nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
+            done
+            for f in "$dir"/*.sm100.cu; do
+              echo "nvcc sm_100: $f"
+              nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
+            done
           done
-          for f in dist_build/*.sm100.cu; do
-            echo "nvcc sm_100: $f"
-            nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
-          done
-          ls -lh dist_build/*.o
+          ls -lh dist_build/*.o native_dist_build/*.o
 
   hip-compile:
-    name: AMD ROCm HIP Compile (gfx942 MI300X)
-    needs: verify-and-unit
+    name: AMD ROCm HIP Compile (gfx942 MI300X, Python + Native zeroc)
+    needs: [verify-and-unit, native-zeroc-compiler]
     runs-on: ubuntu-latest
     container:
       image: rocm/dev-ubuntu-22.04:6.4.3
@@ -144,78 +231,69 @@ jobs:
         with:
           name: zero-generated-sources
           path: dist_build
-      - name: Compile all 10 HIP kernels for AMD MI300X (gfx942, wave64)
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-zero-generated-sources
+          path: native_dist_build
+      - name: Compile all 10 HIP kernels (both Stage-0 Python and Stage-2 native zeroc) for AMD MI300X gfx942
         run: |
           /opt/rocm/bin/hipcc --version
-          for f in dist_build/*.gfx942.hip; do
-            echo "hipcc gfx942: $f"
-            HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off -c "$f" -o "${f%.hip}.o"
+          for dir in dist_build native_dist_build; do
+            echo "=== HIP compiling $dir ==="
+            for f in "$dir"/*.gfx942.hip; do
+              echo "hipcc gfx942: $f"
+              HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off -c "$f" -o "${f%.hip}.o"
+            done
           done
-          ls -lh dist_build/*.o
+          ls -lh dist_build/*.o native_dist_build/*.o
 
   vulkan-spirv-compile:
-    name: Vulkan SPIR-V Compile (glslangValidator)
-    needs: verify-and-unit
+    name: Vulkan SPIR-V Compile (glslangValidator, Python + Native zeroc)
+    needs: [verify-and-unit, native-zeroc-compiler]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: zero-generated-sources
           path: dist_build
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-zero-generated-sources
+          path: native_dist_build
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools
-      - name: Compile all 10 Vulkan GLSL 4.50 compute shaders to SPIR-V (.spv)
+      - name: Compile all 10 Vulkan GLSL 4.50 compute shaders (Python + Native zeroc) to SPIR-V
         run: |
           glslangValidator --version
-          for f in dist_build/*.comp; do
-            echo "glslangValidator -V: $f"
-            glslangValidator -V "$f" -o "${f%.comp}.spv"
+          for dir in dist_build native_dist_build; do
+            echo "=== Vulkan SPIR-V compiling $dir ==="
+            for f in "$dir"/*.comp; do
+              echo "glslangValidator -V: $f"
+              glslangValidator -V "$f" -o "${f%.comp}.spv"
+            done
           done
-          ls -lh dist_build/*.spv
+          ls -lh dist_build/*.spv native_dist_build/*.spv
 
   metal-compile:
-    name: Apple Silicon Metal Compile (xcrun metal)
-    needs: verify-and-unit
+    name: Apple Silicon Metal Compile (xcrun metal, Python + Native zeroc)
+    needs: [verify-and-unit, native-zeroc-compiler]
     runs-on: macos-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: zero-generated-sources
           path: dist_build
-      - name: Compile all 10 Apple Metal shaders to AIR (.air)
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-zero-generated-sources
+          path: native_dist_build
+      - name: Compile all 10 Apple Metal shaders (Python + Native zeroc) to AIR (.air)
         run: |
           xcrun -sdk macosx metal --version
-          for f in dist_build/*.metal; do
-            echo "metal: $f"
-            xcrun -sdk macosx metal -std=metal3.1 -c "$f" -o "${f%.metal}.air"
+          for dir in dist_build native_dist_build; do
+            echo "=== Metal compiling $dir ==="
+            for f in "$dir"/*.metal; do
+              echo "metal: $f"
+              xcrun -sdk macosx metal -std=metal3.1 -c "$f" -o "${f%.metal}.air"
+            done
           done
-          ls -lh dist_build/*.air
-
-  native-zeroc-compiler:
-    name: Stage-1 Native Zero Compiler (zeroc C11 + libz3, zero Python runtime)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Clang and native libz3 (zero Python required)
-        run: sudo apt-get update && sudo apt-get install -y clang libz3-4 libz3-dev
-      - name: Build zeroc under Clang ASan/UBSan (-std=c11 -Wall -Wextra -Werror)
-        env:
-          ASAN_OPTIONS: detect_leaks=0
-        run: |
-          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-            native/zeroc.c native/zero_lexer_parser.c native/zero_verify_native.c native/zero_codegen_native.c \
-            -o native/zeroc -ldl -lm -lstdc++
-          ./native/zeroc version
-      - name: Verify negative counterexamples (Z1001/Z1401) and positive 6-target check natively
-        env:
-          ASAN_OPTIONS: detect_leaks=0
-        run: |
-          ! ./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
-          ! ./native/zeroc check examples/unsafe_barrier.zero --target cuda:sm90
-          ./native/zeroc check kernels/softmax.zero --target all
-          ./native/zeroc check kernels/gemm.zero --target all
-      - name: Compile and run standalone native Zero programs (Tier-1 fn + Tier-2 @kernel + Zero-in-Zero lexer)
-        env:
-          ASAN_OPTIONS: detect_leaks=0
-        run: |
-          ./native/zeroc run examples/native_ai_app.zero --cc clang --runtime runtime
-          ./native/zeroc run examples/selfhost_lexer.zero --cc clang --runtime runtime
+          ls -lh dist_build/*.air native_dist_build/*.air

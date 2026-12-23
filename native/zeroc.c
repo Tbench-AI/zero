@@ -1,15 +1,17 @@
 /*
- * Tbench Zero — Stage-1 Standalone Native Compiler CLI (`zeroc`)
- * Zero Python dependency. Links libz3 dynamically at runtime and compiles
- * Tier-1 Zero Host Language (`fn`, `struct`, native tensors) + Tier-2 Verified `@kernel`s
- * directly into standalone native OS executables.
+ * Tbench Zero — Stage-2 Standalone Native Compiler CLI (`zeroc`)
+ * Zero Python dependency. Links libz3 dynamically at runtime, proves all 5 verification passes
+ * (bounds, alignment, integer safety, barrier uniformity, shared-memory race freedom, and
+ * outward-rounded IEEE-754 f32 intervals), emits native NVIDIA CUDA / AMD ROCm HIP / Apple Metal /
+ * Vulkan SPIR-V / C11 kernels, and compiles Tier-1 Zero Host Language programs into native binaries.
  *
  * Commands:
  *   zeroc version
- *   zeroc check   <file.zero> [--target all|cuda:sm90|hip:gfx942|metal:apple|vulkan:spirv|cpu:c11]
- *   zeroc compile <file.zero> -o <out_binary> [--emit-c <file.c>] [--cc <compiler>] [--runtime <dir>]
- *   zeroc run     <file.zero> [--cc <compiler>] [--runtime <dir>]
- *   zeroc replay  <file.smt2>
+ *   zeroc check   <file.zero> [--target all|cuda:sm90|cuda:sm100|hip:gfx942|metal:apple|vulkan:spirv|cpu:c11]
+ *   zeroc build   <file.zero> [--target all|<id>] [--out <dir>] [--z3 <libz3>]
+ *   zeroc compile <file.zero> -o <exe> [--emit-c <file.c>] [--cc <compiler>] [--runtime <dir>] [--z3 <libz3>]
+ *   zeroc run     <file.zero> [--cc <compiler>] [--runtime <dir>] [--z3 <libz3>] [-- <prog_args...>]
+ *   zeroc replay  <file.smt2> [--z3 <libz3>]
  *
  * Licensed under the Apache License, Version 2.0.
  */
@@ -17,9 +19,19 @@
 #include "zero_ast.h"
 #include "zero_z3_dyn.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#define ZERO_MKDIR(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#define ZERO_MKDIR(p) mkdir((p), 0755)
+#endif
 
 #define ZEROC_VERSION "0.3.0-native"
 
@@ -45,6 +57,22 @@ static char *read_entire_file(const char *path) {
     buf[got] = '\0';
     fclose(f);
     return buf;
+}
+
+static void ensure_dir(const char *dir) {
+    if (!dir || !dir[0]) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    size_t len = strlen(tmp);
+    for (size_t i = 1; i < len; ++i) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char c = tmp[i];
+            tmp[i] = '\0';
+            (void)ZERO_MKDIR(tmp);
+            tmp[i] = c;
+        }
+    }
+    (void)ZERO_MKDIR(tmp);
 }
 
 static int resolve_target_list(const char *spec, zc_target_t *out, int cap) {
@@ -76,12 +104,13 @@ static const char *detect_c_compiler(const char *override_cc) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Tbench Zero Native Compiler v%s (zero Python runtime)\n"
+            "Tbench Zero Stage-2 Native Compiler v%s (zero Python runtime)\n"
             "Usage:\n"
             "  zeroc version\n"
             "  zeroc check   <file.zero> [--target all|<id>] [--z3 <libz3_path>]\n"
+            "  zeroc build   <file.zero> [--target all|<id>] [--out <dir>] [--z3 <libz3_path>]\n"
             "  zeroc compile <file.zero> -o <exe> [--emit-c <file.c>] [--cc <compiler>] [--runtime <dir>] [--z3 <libz3>]\n"
-            "  zeroc run     <file.zero> [--cc <compiler>] [--runtime <dir>] [--z3 <libz3>]\n"
+            "  zeroc run     <file.zero> [--cc <compiler>] [--runtime <dir>] [--z3 <libz3>] [-- <args...>]\n"
             "  zeroc replay  <file.smt2> [--z3 <libz3>]\n",
             ZEROC_VERSION);
 }
@@ -95,14 +124,18 @@ int main(int argc, char **argv) {
     const char *z3_hint = NULL;
     const char *target_spec = "all";
     const char *out_bin = NULL;
+    const char *out_dir = "native_dist";
     const char *emit_c = NULL;
     const char *cc_override = NULL;
     const char *runtime_dir = "runtime";
+    int passthrough_idx = -1;
 
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--z3") == 0 && i + 1 < argc) z3_hint = argv[++i];
+        if (strcmp(argv[i], "--") == 0) { passthrough_idx = i + 1; break; }
+        else if (strcmp(argv[i], "--z3") == 0 && i + 1 < argc) z3_hint = argv[++i];
         else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) target_spec = argv[++i];
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out_bin = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (strcmp(argv[i], "--emit-c") == 0 && i + 1 < argc) emit_c = argv[++i];
         else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) cc_override = argv[++i];
         else if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) runtime_dir = argv[++i];
@@ -154,46 +187,128 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    zc_module_t mod;
-    zc_module_init(&mod, input_path);
+    zc_module_t *mod_ptr = (zc_module_t *)calloc(1, sizeof(zc_module_t));
+    if (!mod_ptr) {
+        fprintf(stderr, "error: out of memory allocating module\n");
+        free(src);
+        return 2;
+    }
+    zc_module_init(mod_ptr, input_path);
     char err[512] = "";
-    if (!zc_parse_source(src, &mod, err, sizeof(err))) {
+    if (!zc_parse_source(src, mod_ptr, err, sizeof(err))) {
         fprintf(stderr, "error[Z0001]: %s\n", err);
         free(src);
-        zc_module_free(&mod);
+        zc_module_free(mod_ptr);
+        free(mod_ptr);
         return 1;
     }
     free(src);
 
-    bool need_verify = (mod.n_kernels > 0);
+    zc_target_t tlist[8];
+    int nt = resolve_target_list(target_spec, tlist, 8);
+    if (nt <= 0) {
+        fprintf(stderr, "error: unknown target '%s'\n", target_spec);
+        zc_module_free(mod_ptr);
+        free(mod_ptr);
+        return 2;
+    }
+
+    bool need_verify = (mod_ptr->n_kernels > 0);
     if (need_verify) {
         zero_z3_api_t z3;
         if (!zero_z3_load(&z3, z3_hint)) {
             fprintf(stderr, "error[Z2001]: could not load libz3 dynamically. Pass --z3 <path> or set ZERO_Z3_LIB.\n");
-            zc_module_free(&mod);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
             return 2;
         }
-        zc_target_t tlist[8];
-        int nt = resolve_target_list(target_spec, tlist, 8);
-        if (nt <= 0) {
-            fprintf(stderr, "error: unknown target '%s'\n", target_spec);
-            zero_z3_unload(&z3);
-            zc_module_free(&mod);
-            return 2;
-        }
-        bool ok = zc_verify_module_native(&mod, tlist, nt, &z3, 3000, strcmp(cmd, "run") == 0);
+        bool ok = zc_verify_module_native(mod_ptr, tlist, nt, &z3, 3000, strcmp(cmd, "run") == 0);
         zero_z3_unload(&z3);
         if (!ok) {
-            zc_module_free(&mod);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
             return 1;
         }
     }
 
     if (strcmp(cmd, "check") == 0) {
-        if (mod.n_kernels == 0) {
-            printf("ZEROC %s -> OK (%d host fn, %d struct, 0 kernels)\n", input_path, mod.n_funcs, mod.n_structs);
+        if (mod_ptr->n_kernels == 0) {
+            printf("ZEROC %s -> OK (%d host fn, %d struct, 0 kernels)\n", input_path, mod_ptr->n_funcs, mod_ptr->n_structs);
         }
-        zc_module_free(&mod);
+        zc_module_free(mod_ptr);
+        free(mod_ptr);
+        return 0;
+    }
+
+    if (strcmp(cmd, "build") == 0) {
+        if (mod_ptr->n_kernels == 0) {
+            fprintf(stderr, "error: no `@kernel` definitions found in '%s' to build.\n", input_path);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
+            return 1;
+        }
+        ensure_dir(out_dir);
+        int emitted = 0;
+        for (int ki = 0; ki < mod_ptr->n_kernels; ++ki) {
+            const zc_kernel_t *k = &mod_ptr->kernels[ki];
+            for (int ti = 0; ti < nt; ++ti) {
+                const zc_target_t *t = &tlist[ti];
+                char path[512];
+                if (strcmp(t->backend, "cuda") == 0) {
+                    const char *tag = (strcmp(t->arch, "sm_100") == 0) ? "sm100" : "sm90";
+                    snprintf(path, sizeof(path), "%s/%s.%s.cu", out_dir, k->name, tag);
+                    FILE *f = fopen(path, "wb");
+                    if (!f) { fprintf(stderr, "error: cannot write '%s'\n", path); zc_module_free(mod_ptr); free(mod_ptr); return 2; }
+                    zc_emit_kernel_gpu(mod_ptr, k, t, f);
+                    fclose(f);
+                    emitted++;
+                } else if (strcmp(t->backend, "hip") == 0) {
+                    snprintf(path, sizeof(path), "%s/%s.gfx942.hip", out_dir, k->name);
+                    FILE *f = fopen(path, "wb");
+                    if (!f) { fprintf(stderr, "error: cannot write '%s'\n", path); zc_module_free(mod_ptr); free(mod_ptr); return 2; }
+                    zc_emit_kernel_gpu(mod_ptr, k, t, f);
+                    fclose(f);
+                    emitted++;
+                } else if (strcmp(t->backend, "metal") == 0) {
+                    snprintf(path, sizeof(path), "%s/%s.metal", out_dir, k->name);
+                    FILE *f = fopen(path, "wb");
+                    if (!f) { fprintf(stderr, "error: cannot write '%s'\n", path); zc_module_free(mod_ptr); free(mod_ptr); return 2; }
+                    zc_emit_kernel_metal(mod_ptr, k, t, f);
+                    fclose(f);
+                    emitted++;
+                } else if (strcmp(t->backend, "vulkan") == 0) {
+                    snprintf(path, sizeof(path), "%s/%s.comp", out_dir, k->name);
+                    FILE *f = fopen(path, "wb");
+                    if (!f) { fprintf(stderr, "error: cannot write '%s'\n", path); zc_module_free(mod_ptr); free(mod_ptr); return 2; }
+                    zc_emit_kernel_vulkan(mod_ptr, k, t, f);
+                    fclose(f);
+                    emitted++;
+                } else if (strcmp(t->backend, "cpu") == 0) {
+                    char hpath[512];
+                    snprintf(hpath, sizeof(hpath), "%s/%s.h", out_dir, k->name);
+                    snprintf(path, sizeof(path), "%s/%s.c", out_dir, k->name);
+                    FILE *hf = fopen(hpath, "wb");
+                    FILE *cf = fopen(path, "wb");
+                    if (!hf || !cf) {
+                        if (hf) fclose(hf);
+                        if (cf) fclose(cf);
+                        fprintf(stderr, "error: cannot write '%s' / '%s'\n", hpath, path);
+                        zc_module_free(mod_ptr);
+                        free(mod_ptr);
+                        return 2;
+                    }
+                    zc_emit_kernel_c11_header(mod_ptr, k, hf);
+                    zc_emit_kernel_c11_source(mod_ptr, k, cf, 32);
+                    fclose(hf);
+                    fclose(cf);
+                    emitted += 2;
+                }
+            }
+        }
+        printf("BUILT %s -> %s (%d verified native files across %d targets, zero Python runtime)\n",
+               input_path, out_dir, emitted, nt);
+        zc_module_free(mod_ptr);
+        free(mod_ptr);
         return 0;
     }
 
@@ -218,10 +333,11 @@ int main(int argc, char **argv) {
         FILE *cf = fopen(c_tmp, "wb");
         if (!cf) {
             fprintf(stderr, "error: cannot open '%s' for writing\n", c_tmp);
-            zc_module_free(&mod);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
             return 2;
         }
-        zc_emit_standalone_c11(&mod, cf, 32);
+        zc_emit_standalone_c11(mod_ptr, cf, 32);
         fclose(cf);
 
         const char *cc = detect_c_compiler(cc_override);
@@ -239,39 +355,49 @@ int main(int argc, char **argv) {
         if (!emit_c) remove(c_tmp);
         if (rc != 0) {
             fprintf(stderr, "error: native C11 link failed (cmd: %s)\n", cmdline);
-            zc_module_free(&mod);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
             return 1;
         }
 
         if (strcmp(cmd, "compile") == 0) {
             printf("COMPILED %s -> %s (%d fn, %d verified kernels, zero Python runtime)\n",
-                   input_path, exe_tmp, mod.n_funcs, mod.n_kernels);
-            zc_module_free(&mod);
+                   input_path, exe_tmp, mod_ptr->n_funcs, mod_ptr->n_kernels);
+            zc_module_free(mod_ptr);
+            free(mod_ptr);
             return 0;
         }
 
         /* Execute native compiled binary directly */
-        char run_cmd[600];
+        char run_cmd[2048];
+        size_t pos = 0;
 #if defined(_WIN32)
         char win_exe[512];
         snprintf(win_exe, sizeof(win_exe), "%s", exe_tmp);
         for (char *wp = win_exe; *wp; ++wp) {
             if (*wp == '/') *wp = '\\';
         }
-        snprintf(run_cmd, sizeof(run_cmd), "\"%s\"", win_exe);
+        pos += (size_t)snprintf(run_cmd + pos, sizeof(run_cmd) - pos, "\"%s\"", win_exe);
 #else
         if (exe_tmp[0] == '/' || (exe_tmp[0] == '.' && exe_tmp[1] == '/'))
-            snprintf(run_cmd, sizeof(run_cmd), "\"%s\"", exe_tmp);
+            pos += (size_t)snprintf(run_cmd + pos, sizeof(run_cmd) - pos, "\"%s\"", exe_tmp);
         else
-            snprintf(run_cmd, sizeof(run_cmd), "./\"%s\"", exe_tmp);
+            pos += (size_t)snprintf(run_cmd + pos, sizeof(run_cmd) - pos, "./\"%s\"", exe_tmp);
 #endif
+        if (passthrough_idx > 0) {
+            for (int pi = passthrough_idx; pi < argc && pos + 4 < sizeof(run_cmd); ++pi) {
+                pos += (size_t)snprintf(run_cmd + pos, sizeof(run_cmd) - pos, " \"%s\"", argv[pi]);
+            }
+        }
         int run_rc = system(run_cmd);
         if (!out_bin) remove(exe_tmp);
-        zc_module_free(&mod);
+        zc_module_free(mod_ptr);
+        free(mod_ptr);
         return run_rc == 0 ? 0 : 1;
     }
 
     print_usage();
-    zc_module_free(&mod);
+    zc_module_free(mod_ptr);
+    free(mod_ptr);
     return 2;
 }

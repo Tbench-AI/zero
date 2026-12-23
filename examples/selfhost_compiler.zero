@@ -1,0 +1,641 @@
+# Stage-2 Self-Hosting Zero-in-Zero Compiler (`examples/selfhost_compiler.zero`)
+# Written 100% in the Zero Host Language and compiled to a standalone native binary by `zeroc`.
+# Includes:
+#   1. Indentation-aware Lexer (INDENT / DEDENT / keywords / operators / literals)
+#   2. Recursive-Descent Parser (fn, let, var, assign, if/else, while, return, assert, print, exprs)
+#   3. Static Checker (undefined variable detection + immutable `let` reassignment rejection)
+#   4. Strict C11 (-Wall -Wextra -Werror) Code Generator emitting runnable native C11 programs
+#
+# Usage:
+#   selfhost_zc                           -> runs built-in positive + negative compiler self-tests
+#   selfhost_zc <input.zero> <output.c>   -> compiles <input.zero> to standalone C11 <output.c>
+
+fn is_alpha(c: i64) -> bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fn is_digit(c: i64) -> bool:
+    return c >= 48 and c <= 57
+
+fn is_alnum(c: i64) -> bool:
+    return is_alpha(c) or is_digit(c)
+
+fn kw_kind(src: str, pos: i64, len: i64) -> i64:
+    if str_eq_slice(src, pos, len, "fn"):
+        return 10
+    if str_eq_slice(src, pos, len, "let"):
+        return 11
+    if str_eq_slice(src, pos, len, "var"):
+        return 12
+    if str_eq_slice(src, pos, len, "if"):
+        return 13
+    if str_eq_slice(src, pos, len, "else"):
+        return 14
+    if str_eq_slice(src, pos, len, "while"):
+        return 15
+    if str_eq_slice(src, pos, len, "return"):
+        return 16
+    if str_eq_slice(src, pos, len, "and"):
+        return 17
+    if str_eq_slice(src, pos, len, "or"):
+        return 18
+    if str_eq_slice(src, pos, len, "not"):
+        return 19
+    if str_eq_slice(src, pos, len, "true") or str_eq_slice(src, pos, len, "True"):
+        return 20
+    if str_eq_slice(src, pos, len, "false") or str_eq_slice(src, pos, len, "False"):
+        return 21
+    return 5
+
+fn push_tok(tk_k: IVec, tk_p: IVec, tk_l: IVec, tk_ln: IVec, k: i64, p: i64, l: i64, ln: i64):
+    ivec_push(tk_k, k)
+    ivec_push(tk_p, p)
+    ivec_push(tk_l, l)
+    ivec_push(tk_ln, ln)
+
+fn lex_source(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, tk_ln: IVec) -> i64:
+    let n = str_len(src)
+    let ind_stk = ivec_new()
+    ivec_push(ind_stk, 0)
+    var ind_top = 0
+    var i = 0
+    var line = 1
+    var at_bol = true
+    var pdepth = 0
+    var errs = 0
+
+    while i < n:
+        if at_bol and pdepth == 0:
+            var sp = 0
+            var q = i
+            while q < n and (str_byte(src, q) == 32 or str_byte(src, q) == 9):
+                if str_byte(src, q) == 9:
+                    sp = sp + 4
+                else:
+                    sp = sp + 1
+                q = q + 1
+            if q < n and str_byte(src, q) == 13:
+                q = q + 1
+            if q >= n or str_byte(src, q) == 10 or str_byte(src, q) == 35:
+                while q < n and str_byte(src, q) != 10:
+                    q = q + 1
+                if q < n and str_byte(src, q) == 10:
+                    q = q + 1
+                    line = line + 1
+                i = q
+                continue
+            i = q
+            at_bol = false
+            let top_sp = ivec_get(ind_stk, ind_top)
+            if sp > top_sp:
+                ind_top = ind_top + 1
+                if ind_top < ivec_len(ind_stk):
+                    ivec_set(ind_stk, ind_top, sp)
+                else:
+                    ivec_push(ind_stk, sp)
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 3, i, 0, line)
+            else:
+                while sp < ivec_get(ind_stk, ind_top):
+                    ind_top = ind_top - 1
+                    push_tok(tk_k, tk_p, tk_l, tk_ln, 4, i, 0, line)
+                if sp != ivec_get(ind_stk, ind_top):
+                    errs = errs + 1
+
+        let c = str_byte(src, i)
+        if c == 32 or c == 9 or c == 13:
+            i = i + 1
+            continue
+        if c == 35:
+            while i < n and str_byte(src, i) != 10:
+                i = i + 1
+            continue
+        if c == 10:
+            if pdepth == 0:
+                let nt = ivec_len(tk_k)
+                if nt > 0:
+                    let pk = ivec_get(tk_k, nt - 1)
+                    if pk != 2 and pk != 3 and pk != 4:
+                        push_tok(tk_k, tk_p, tk_l, tk_ln, 2, i, 1, line)
+                at_bol = true
+            i = i + 1
+            line = line + 1
+            continue
+        if is_alpha(c):
+            let s = i
+            while i < n and is_alnum(str_byte(src, i)):
+                i = i + 1
+            let k = kw_kind(src, s, i - s)
+            push_tok(tk_k, tk_p, tk_l, tk_ln, k, s, i - s, line)
+            continue
+        if is_digit(c):
+            let s = i
+            while i < n and is_digit(str_byte(src, i)):
+                i = i + 1
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 6, s, i - s, line)
+            continue
+        if i + 1 < n:
+            let c2 = str_byte(src, i + 1)
+            if c == 45 and c2 == 62:
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 32, i, 2, line)
+                i = i + 2
+                continue
+            if c == 47 and c2 == 47:
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 43, i, 2, line)
+                i = i + 2
+                continue
+            if c == 61 and c2 == 61:
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 50, i, 2, line)
+                i = i + 2
+                continue
+            if c == 33 and c2 == 61:
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 51, i, 2, line)
+                i = i + 2
+                continue
+            if c == 60 and c2 == 61:
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 53, i, 2, line)
+                i = i + 2
+                continue
+            if c == 62 and c2 == 61:
+                push_tok(tk_k, tk_p, tk_l, tk_ln, 55, i, 2, line)
+                i = i + 2
+                continue
+        if c == 58:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 30, i, 1, line)
+        elif c == 44:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 31, i, 1, line)
+        elif c == 40:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 33, i, 1, line)
+            pdepth = pdepth + 1
+        elif c == 41:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 34, i, 1, line)
+            if pdepth > 0:
+                pdepth = pdepth - 1
+        elif c == 43:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 40, i, 1, line)
+        elif c == 45:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 41, i, 1, line)
+        elif c == 42:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 42, i, 1, line)
+        elif c == 37:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 44, i, 1, line)
+        elif c == 61:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 45, i, 1, line)
+        elif c == 60:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 52, i, 1, line)
+        elif c == 62:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 54, i, 1, line)
+        else:
+            errs = errs + 1
+        i = i + 1
+
+    let nt_end = ivec_len(tk_k)
+    if nt_end > 0:
+        let lk = ivec_get(tk_k, nt_end - 1)
+        if lk != 2 and lk != 4:
+            push_tok(tk_k, tk_p, tk_l, tk_ln, 2, n, 0, line)
+    while ind_top > 0:
+        ind_top = ind_top - 1
+        push_tok(tk_k, tk_p, tk_l, tk_ln, 4, n, 0, line)
+    push_tok(tk_k, tk_p, tk_l, tk_ln, 1, n, 0, line)
+    ivec_free(ind_stk)
+    return errs
+
+# State IVec `st`: [0]=pos, [1]=errors, [2]=fn_count, [3]=stmt_count, [4]=expr_count, [5]=has_main
+fn cur_k(tk_k: IVec, st: IVec) -> i64:
+    return ivec_get(tk_k, ivec_get(st, 0))
+
+fn adv(tk_k: IVec, st: IVec) -> i64:
+    let p = ivec_get(st, 0)
+    let nt = ivec_len(tk_k)
+    if p + 1 < nt:
+        ivec_set(st, 0, p + 1)
+    return p
+
+fn expect_k(tk_k: IVec, st: IVec, want: i64) -> bool:
+    if cur_k(tk_k, st) == want:
+        adv(tk_k, st)
+        return true
+    ivec_set(st, 1, ivec_get(st, 1) + 1)
+    return false
+
+fn skip_nl(tk_k: IVec, st: IVec):
+    while cur_k(tk_k, st) == 2:
+        adv(tk_k, st)
+
+fn find_sym(src: str, sym_p: IVec, sym_l: IVec, pos: i64, len: i64) -> i64:
+    var i = ivec_len(sym_p) - 1
+    while i >= 0:
+        if str_slice_eq(src, ivec_get(sym_p, i), ivec_get(sym_l, i), pos, len):
+            return i
+        i = i - 1
+    return -1
+
+fn add_sym(sym_p: IVec, sym_l: IVec, sym_m: IVec, pos: i64, len: i64, is_mut: i64):
+    ivec_push(sym_p, pos)
+    ivec_push(sym_l, len)
+    ivec_push(sym_m, is_mut)
+
+fn emit_ind(out: StrBuf, n: i64):
+    var i = 0
+    while i < n:
+        buf_push_byte(out, 32)
+        i = i + 1
+
+fn emit_c_type(src: str, pos: i64, len: i64, out: StrBuf):
+    if str_eq_slice(src, pos, len, "i32"):
+        buf_push_str(out, "int32_t")
+    elif str_eq_slice(src, pos, len, "bool"):
+        buf_push_str(out, "bool")
+    elif str_eq_slice(src, pos, len, "void"):
+        buf_push_str(out, "void")
+    else:
+        buf_push_str(out, "int64_t")
+
+fn parse_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    ivec_set(st, 4, ivec_get(st, 4) + 1)
+    let k = cur_k(tk_k, st)
+    if k == 6:
+        let ti = adv(tk_k, st)
+        buf_push_slice(out, src, ivec_get(tk_p, ti), ivec_get(tk_l, ti))
+        buf_push_str(out, "LL")
+        return
+    if k == 20:
+        adv(tk_k, st)
+        buf_push_str(out, "true")
+        return
+    if k == 21:
+        adv(tk_k, st)
+        buf_push_str(out, "false")
+        return
+    if k == 33:
+        adv(tk_k, st)
+        buf_push_str(out, "(")
+        parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        expect_k(tk_k, st, 34)
+        buf_push_str(out, ")")
+        return
+    if k == 5:
+        let ti = adv(tk_k, st)
+        let np = ivec_get(tk_p, ti)
+        let nl = ivec_get(tk_l, ti)
+        if cur_k(tk_k, st) == 33:
+            adv(tk_k, st)
+            buf_push_str(out, "zfn_")
+            buf_push_slice(out, src, np, nl)
+            buf_push_str(out, "(")
+            var argc = 0
+            while cur_k(tk_k, st) != 34 and cur_k(tk_k, st) != 1:
+                if argc > 0:
+                    buf_push_str(out, ", ")
+                parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+                argc = argc + 1
+                if cur_k(tk_k, st) == 31:
+                    adv(tk_k, st)
+                else:
+                    break
+            expect_k(tk_k, st, 34)
+            buf_push_str(out, ")")
+            return
+        if find_sym(src, sym_p, sym_l, np, nl) < 0:
+            ivec_set(st, 1, ivec_get(st, 1) + 1)
+        buf_push_str(out, "zv_")
+        buf_push_slice(out, src, np, nl)
+        return
+    ivec_set(st, 1, ivec_get(st, 1) + 1)
+    buf_push_str(out, "0LL")
+
+fn parse_unary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    let k = cur_k(tk_k, st)
+    if k == 41:
+        adv(tk_k, st)
+        buf_push_str(out, "(-(")
+        parse_unary(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        buf_push_str(out, "))")
+        return
+    if k == 19:
+        adv(tk_k, st)
+        buf_push_str(out, "(!(")
+        parse_unary(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        buf_push_str(out, "))")
+        return
+    parse_primary(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+
+fn parse_mul(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    parse_unary(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+    while cur_k(tk_k, st) == 42 or cur_k(tk_k, st) == 43 or cur_k(tk_k, st) == 44:
+        let ok = cur_k(tk_k, st)
+        adv(tk_k, st)
+        if ok == 42:
+            buf_push_str(out, " * ")
+        elif ok == 43:
+            buf_push_str(out, " / ")
+        else:
+            buf_push_str(out, " % ")
+        parse_unary(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+
+fn parse_add(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    parse_mul(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+    while cur_k(tk_k, st) == 40 or cur_k(tk_k, st) == 41:
+        let ok = cur_k(tk_k, st)
+        adv(tk_k, st)
+        if ok == 40:
+            buf_push_str(out, " + ")
+        else:
+            buf_push_str(out, " - ")
+        parse_mul(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+
+fn parse_cmp(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    parse_add(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+    let k = cur_k(tk_k, st)
+    if k >= 50 and k <= 55:
+        adv(tk_k, st)
+        if k == 50:
+            buf_push_str(out, " == ")
+        elif k == 51:
+            buf_push_str(out, " != ")
+        elif k == 52:
+            buf_push_str(out, " < ")
+        elif k == 53:
+            buf_push_str(out, " <= ")
+        elif k == 54:
+            buf_push_str(out, " > ")
+        else:
+            buf_push_str(out, " >= ")
+        parse_add(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+
+fn parse_and(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    parse_cmp(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+    while cur_k(tk_k, st) == 17:
+        adv(tk_k, st)
+        buf_push_str(out, " && ")
+        parse_cmp(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+
+fn parse_or(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, out: StrBuf):
+    parse_and(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+    while cur_k(tk_k, st) == 18:
+        adv(tk_k, st)
+        buf_push_str(out, " || ")
+        parse_and(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+
+fn parse_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, sym_m: IVec, out: StrBuf, ind: i64):
+    skip_nl(tk_k, st)
+    if not expect_k(tk_k, st, 3):
+        return
+    while cur_k(tk_k, st) != 4 and cur_k(tk_k, st) != 1:
+        skip_nl(tk_k, st)
+        if cur_k(tk_k, st) == 4 or cur_k(tk_k, st) == 1:
+            break
+        parse_stmt(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, sym_m, out, ind)
+    expect_k(tk_k, st, 4)
+
+fn parse_stmt(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, st: IVec, sym_p: IVec, sym_l: IVec, sym_m: IVec, out: StrBuf, ind: i64):
+    ivec_set(st, 3, ivec_get(st, 3) + 1)
+    let k = cur_k(tk_k, st)
+    if k == 11 or k == 12:
+        let is_mut = 1 if k == 12 else 0
+        adv(tk_k, st)
+        let ni = adv(tk_k, st)
+        let np = ivec_get(tk_p, ni)
+        let nl = ivec_get(tk_l, ni)
+        expect_k(tk_k, st, 45)
+        emit_ind(out, ind)
+        buf_push_str(out, "int64_t zv_")
+        buf_push_slice(out, src, np, nl)
+        buf_push_str(out, " = ")
+        parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        buf_push_str(out, ";\n")
+        add_sym(sym_p, sym_l, sym_m, np, nl, is_mut)
+        skip_nl(tk_k, st)
+        return
+    if k == 16:
+        adv(tk_k, st)
+        emit_ind(out, ind)
+        buf_push_str(out, "return ")
+        parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        buf_push_str(out, ";\n")
+        skip_nl(tk_k, st)
+        return
+    if k == 13:
+        adv(tk_k, st)
+        emit_ind(out, ind)
+        buf_push_str(out, "if (")
+        parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        buf_push_str(out, ") {\n")
+        expect_k(tk_k, st, 30)
+        parse_block(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, sym_m, out, ind + 4)
+        emit_ind(out, ind)
+        if cur_k(tk_k, st) == 14:
+            adv(tk_k, st)
+            expect_k(tk_k, st, 30)
+            buf_push_str(out, "} else {\n")
+            parse_block(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, sym_m, out, ind + 4)
+            emit_ind(out, ind)
+        buf_push_str(out, "}\n")
+        return
+    if k == 15:
+        adv(tk_k, st)
+        emit_ind(out, ind)
+        buf_push_str(out, "while (")
+        parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+        buf_push_str(out, ") {\n")
+        expect_k(tk_k, st, 30)
+        parse_block(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, sym_m, out, ind + 4)
+        emit_ind(out, ind)
+        buf_push_str(out, "}\n")
+        return
+    if k == 5:
+        let ni = adv(tk_k, st)
+        let np = ivec_get(tk_p, ni)
+        let nl = ivec_get(tk_l, ni)
+        if cur_k(tk_k, st) == 45:
+            adv(tk_k, st)
+            let si = find_sym(src, sym_p, sym_l, np, nl)
+            if si < 0 or ivec_get(sym_m, si) == 0:
+                ivec_set(st, 1, ivec_get(st, 1) + 1)
+            emit_ind(out, ind)
+            buf_push_str(out, "zv_")
+            buf_push_slice(out, src, np, nl)
+            buf_push_str(out, " = ")
+            parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+            buf_push_str(out, ";\n")
+            skip_nl(tk_k, st)
+            return
+        if cur_k(tk_k, st) == 33:
+            adv(tk_k, st)
+            if str_eq_slice(src, np, nl, "assert"):
+                emit_ind(out, ind)
+                buf_push_str(out, "if (!(")
+                parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+                buf_push_str(out, ")) { fprintf(stderr, \"Self-host assert failed\\n\"); return 1; }\n")
+                expect_k(tk_k, st, 34)
+                skip_nl(tk_k, st)
+                return
+            if str_eq_slice(src, np, nl, "print"):
+                emit_ind(out, ind)
+                buf_push_str(out, "printf(\"%\" PRId64 \"\\n\", (int64_t)(")
+                parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+                buf_push_str(out, "));\n")
+                expect_k(tk_k, st, 34)
+                skip_nl(tk_k, st)
+                return
+            emit_ind(out, ind)
+            buf_push_str(out, "zfn_")
+            buf_push_slice(out, src, np, nl)
+            buf_push_str(out, "(")
+            var argc = 0
+            while cur_k(tk_k, st) != 34 and cur_k(tk_k, st) != 1:
+                if argc > 0:
+                    buf_push_str(out, ", ")
+                parse_or(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, out)
+                argc = argc + 1
+                if cur_k(tk_k, st) == 31:
+                    adv(tk_k, st)
+                else:
+                    break
+            expect_k(tk_k, st, 34)
+            buf_push_str(out, ");\n")
+            skip_nl(tk_k, st)
+            return
+    ivec_set(st, 1, ivec_get(st, 1) + 1)
+    adv(tk_k, st)
+    skip_nl(tk_k, st)
+
+fn compile_zero_to_c11(src: str, out: StrBuf, stats: IVec) -> i64:
+    let tk_k = ivec_new()
+    let tk_p = ivec_new()
+    let tk_l = ivec_new()
+    let tk_ln = ivec_new()
+    let lex_errs = lex_source(src, tk_k, tk_p, tk_l, tk_ln)
+    let st = ivec_new()
+    ivec_push(st, 0)
+    ivec_push(st, lex_errs)
+    ivec_push(st, 0)
+    ivec_push(st, 0)
+    ivec_push(st, 0)
+    ivec_push(st, 0)
+
+    buf_push_str(out, "/* Emitted by Tbench Zero Self-Hosted Compiler (written in Zero, compiled by zeroc) */\n")
+    buf_push_str(out, "#include <inttypes.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n\n")
+
+    while cur_k(tk_k, st) != 1:
+        skip_nl(tk_k, st)
+        if cur_k(tk_k, st) == 1:
+            break
+        if not expect_k(tk_k, st, 10):
+            adv(tk_k, st)
+            continue
+        let fni = adv(tk_k, st)
+        let fnp = ivec_get(tk_p, fni)
+        let fnl = ivec_get(tk_l, fni)
+        if str_eq_slice(src, fnp, fnl, "main"):
+            ivec_set(st, 5, 1)
+        ivec_set(st, 2, ivec_get(st, 2) + 1)
+
+        let sym_p = ivec_new()
+        let sym_l = ivec_new()
+        let sym_m = ivec_new()
+        let p_buf = buf_new()
+
+        expect_k(tk_k, st, 33)
+        var np_cnt = 0
+        while cur_k(tk_k, st) != 34 and cur_k(tk_k, st) != 1:
+            let pi = adv(tk_k, st)
+            let pp = ivec_get(tk_p, pi)
+            let pl = ivec_get(tk_l, pi)
+            expect_k(tk_k, st, 30)
+            let ti = adv(tk_k, st)
+            if np_cnt > 0:
+                buf_push_str(p_buf, ", ")
+            emit_c_type(src, ivec_get(tk_p, ti), ivec_get(tk_l, ti), p_buf)
+            buf_push_str(p_buf, " zv_")
+            buf_push_slice(out, src, 0, 0)
+            buf_push_slice(p_buf, src, pp, pl)
+            add_sym(sym_p, sym_l, sym_m, pp, pl, 1)
+            np_cnt = np_cnt + 1
+            if cur_k(tk_k, st) == 31:
+                adv(tk_k, st)
+            else:
+                break
+        expect_k(tk_k, st, 34)
+
+        var ret_p = 0
+        var ret_l = 0
+        if cur_k(tk_k, st) == 32:
+            adv(tk_k, st)
+            let rti = adv(tk_k, st)
+            ret_p = ivec_get(tk_p, rti)
+            ret_l = ivec_get(tk_l, rti)
+        expect_k(tk_k, st, 30)
+
+        buf_push_str(out, "static ")
+        if ret_l > 0:
+            emit_c_type(src, ret_p, ret_l, out)
+        else:
+            buf_push_str(out, "void")
+        buf_push_str(out, " zfn_")
+        buf_push_slice(out, src, fnp, fnl)
+        buf_push_str(out, "(")
+        if np_cnt == 0:
+            buf_push_str(out, "void")
+        else:
+            buf_push_str(out, buf_str(p_buf))
+        buf_push_str(out, ") {\n")
+        buf_free(p_buf)
+
+        parse_block(src, tk_k, tk_p, tk_l, st, sym_p, sym_l, sym_m, out, 4)
+        buf_push_str(out, "}\n\n")
+        ivec_free(sym_p)
+        ivec_free(sym_l)
+        ivec_free(sym_m)
+
+    if ivec_get(st, 5) == 1:
+        buf_push_str(out, "int main(void) {\n    return (int)zfn_main();\n}\n")
+
+    ivec_push(stats, ivec_len(tk_k))
+    ivec_push(stats, ivec_get(st, 2))
+    ivec_push(stats, ivec_get(st, 3))
+    ivec_push(stats, ivec_get(st, 4))
+    let errs = ivec_get(st, 1)
+    ivec_free(tk_k)
+    ivec_free(tk_p)
+    ivec_free(tk_l)
+    ivec_free(tk_ln)
+    ivec_free(st)
+    return errs
+
+fn main() -> i32:
+    if args_count() >= 3:
+        let in_path = args_get(1)
+        let out_path = args_get(2)
+        let src = file_read(in_path)
+        assert(str_len(src) > 0)
+        let c_out = buf_new()
+        let stats = ivec_new()
+        let errs = compile_zero_to_c11(src, c_out, stats)
+        assert(errs == 0)
+        let wrc = file_write(out_path, buf_str(c_out))
+        assert(wrc == 0)
+        print("ZERO SELF-HOST COMPILER OK | tokens=", ivec_get(stats, 0), " fns=", ivec_get(stats, 1), " stmts=", ivec_get(stats, 2), " exprs=", ivec_get(stats, 3), " -> ", out_path)
+        buf_free(c_out)
+        ivec_free(stats)
+        return 0
+
+    let good_src: str = "fn fib(n: i64) -> i64:\n    if n <= 1:\n        return n\n    var a = 0\n    var b = 1\n    var i = 2\n    while i <= n:\n        let nx = a + b\n        a = b\n        b = nx\n        i = i + 1\n    return b\n\nfn main() -> i32:\n    let r = fib(10)\n    assert(r == 55)\n    print(r)\n    return 0\n"
+    let c_out = buf_new()
+    let stats = ivec_new()
+    let errs = compile_zero_to_c11(good_src, c_out, stats)
+    assert(errs == 0)
+    assert(ivec_get(stats, 1) == 2)
+
+    # Negative static check test: immutable `let` reassignment must be rejected!
+    let bad_src: str = "fn bad() -> i64:\n    let x = 1\n    x = 2\n    return x\n"
+    let bad_out = buf_new()
+    let bad_stats = ivec_new()
+    let bad_errs = compile_zero_to_c11(bad_src, bad_out, bad_stats)
+    assert(bad_errs > 0)
+
+    print("ZERO SELF-HOST COMPILER OK | tokens=", ivec_get(stats, 0), " fns=", ivec_get(stats, 1), " stmts=", ivec_get(stats, 2), " exprs=", ivec_get(stats, 3), " neg_let_caught=", bad_errs > 0)
+    buf_free(c_out)
+    buf_free(bad_out)
+    ivec_free(stats)
+    ivec_free(bad_stats)
+    return 0
