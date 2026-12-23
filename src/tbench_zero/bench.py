@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .frontend import parse_zero_file
-from .interpreter import compile_and_load_c11, f32_to_bf16_u16, find_c_compiler, simulate_kernel
+from .interpreter import compile_and_load_c11, f32_to_bf16_u16, find_c_compiler, simulate_kernel, unload_c11_library
 from .targets import resolve_targets
 from .verify import verify_module
 
@@ -52,7 +52,7 @@ def benchmark_kernel_file(
     bytes_moved = 0
     shape_desc = ""
 
-    with tempfile.TemporaryDirectory(prefix="zero_bench_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="zero_bench_", ignore_cleanup_errors=True) as tmp:
         lib = compile_and_load_c11(k, target, Path(tmp)) if has_cc else None
         backend_used = f"native_c11 (subgroup={subgroup})" if lib is not None else f"python_sim (subgroup={subgroup})"
 
@@ -137,17 +137,20 @@ def benchmark_kernel_file(
         else:
             raise ValueError(f"No built-in benchmark workload defined for `{k.name}` yet.")
 
-        for _ in range(warmup):
-            rc = call()
-            if rc != 0:
-                raise RuntimeError(f"Benchmark warmup failed with rc={rc}")
-        for _ in range(iters):
-            t0 = time.perf_counter()
-            rc = call()
-            dt = (time.perf_counter() - t0) * 1000.0
-            if rc != 0:
-                raise RuntimeError(f"Benchmark run failed with rc={rc}")
-            timings_ms.append(dt)
+        try:
+            for _ in range(warmup):
+                rc = call()
+                if rc != 0:
+                    raise RuntimeError(f"Benchmark warmup failed with rc={rc}")
+            for _ in range(iters):
+                t0 = time.perf_counter()
+                rc = call()
+                dt = (time.perf_counter() - t0) * 1000.0
+                if rc != 0:
+                    raise RuntimeError(f"Benchmark run failed with rc={rc}")
+                timings_ms.append(dt)
+        finally:
+            unload_c11_library(lib)
 
     med_ms = statistics.median(timings_ms)
     sec = max(med_ms / 1000.0, 1e-9)

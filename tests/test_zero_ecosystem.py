@@ -235,7 +235,7 @@ def test_zero_eval_sdk_and_bench_and_pkg_bundle(tmp_path: Path) -> None:
             }
         ],
     )
-    assert r_good["reward"] == 1.0 and r_good["differential_ok"] is True
+    assert r_good["reward"] == 1.0 and r_good["differential_ok"] is True, f"eval failed: {r_good}"
 
     # 2. Local reproducible benchmark harness
     b = benchmark_kernel_file(KERNELS_DIR / "swiglu.zero", warmup=1, iters=3)

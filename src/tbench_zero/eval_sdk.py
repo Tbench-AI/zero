@@ -16,7 +16,7 @@ from typing import Any
 from .codegen import emit_c11_header, emit_c11_source, emit_gpu_source, emit_metal_source, emit_vulkan_source
 from .diagnostics import ZeroError
 from .frontend import parse_zero_source
-from .interpreter import compile_and_load_c11, find_c_compiler, simulate_kernel
+from .interpreter import compile_and_load_c11, find_c_compiler, simulate_kernel, unload_c11_library
 from .targets import resolve_targets
 from .verify import verify_module
 
@@ -86,8 +86,9 @@ def evaluate_candidate(
                 emit_c11_header(k)
                 emit_c11_source(k, t, verify_report=rep)
                 if find_c_compiler() is not None:
-                    with tempfile.TemporaryDirectory(prefix="zero_eval_c11_") as td:
-                        compile_and_load_c11(k, t, Path(td), verify_report=rep)
+                    with tempfile.TemporaryDirectory(prefix="zero_eval_c11_", ignore_cleanup_errors=True) as td:
+                        lib = compile_and_load_c11(k, t, Path(td), verify_report=rep)
+                        unload_c11_library(lib)
     except Exception as exc:
         result["feedback"].append(f"Codegen/compile error: {exc}")
         result["reward"] = 0.5

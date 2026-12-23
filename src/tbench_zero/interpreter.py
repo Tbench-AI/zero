@@ -478,6 +478,22 @@ def find_c_compiler() -> tuple[str, str] | None:
     return None
 
 
+def unload_c11_library(lib: ctypes.CDLL | None) -> None:
+    """Release a loaded shared library handle (required on Windows before deleting temp DLLs)."""
+    if lib is None:
+        return
+    if platform.system() == "Windows":
+        try:
+            handle = getattr(lib, "_handle", None)
+            if handle:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+                kernel32.FreeLibrary.restype = ctypes.c_int
+                kernel32.FreeLibrary(ctypes.c_void_p(handle))
+        except Exception:
+            pass
+
+
 def compile_and_load_c11(
     kernel: KernelIR,
     target: TargetSpec,
@@ -513,6 +529,8 @@ def compile_and_load_c11(
             "-fno-fast-math",
             "-shared",
         ]
+        if is_win and kind in ("gcc", "cc"):
+            cmd.append("-static-libgcc")
         if not is_win:
             cmd.append("-fPIC")
         cmd.extend([str(c_path), "-o", str(lib_path)])
@@ -523,7 +541,7 @@ def compile_and_load_c11(
     if proc.returncode != 0:
         raise RuntimeError(f"C11 compilation failed ({' '.join(cmd)}):\n{proc.stdout}\n{proc.stderr}")
 
-    lib = ctypes.CDLL(str(lib_path))
+    lib = ctypes.CDLL(str(lib_path), winmode=0) if is_win else ctypes.CDLL(str(lib_path))
     fn = getattr(lib, f"zero_{kernel.name}_cpu")
     argtypes: list[Any] = []
     for p in kernel.params:

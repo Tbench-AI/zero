@@ -35,6 +35,7 @@ from .interpreter import (
     f32_to_bf16_u16,
     find_c_compiler,
     simulate_kernel,
+    unload_c11_library,
 )
 from .ir import KernelIR, pretty_print_kernel
 from .lsp import run_lsp_server
@@ -160,7 +161,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 c_path.write_text(emit_c11_source(k, t, verify_report=rep), encoding="utf-8")
                 emitted_files.extend([str(h_path), str(c_path)])
                 if args.compile:
-                    compile_and_load_c11(k, t, out_dir, verify_report=rep)
+                    lib_built = compile_and_load_c11(k, t, out_dir, verify_report=rep)
+                    unload_c11_library(lib_built)
 
     sys.stdout.write(f"ZERO  Verified and built {len(emitted_files)} artifact(s) -> {out_dir}\n")
     for f in emitted_files:
@@ -229,7 +231,7 @@ def _run_differential_for_kernel(
     lib = None
     tmp_ctx = None
     if use_c11:
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="zero_c11_")
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="zero_c11_", ignore_cleanup_errors=True)
         lib = compile_and_load_c11(k, cpu_target, Path(tmp_ctx.name))
         notes.append(f"backend=c11 (native compiled, subgroup={subgroup_width})")
     else:
@@ -497,6 +499,7 @@ def _run_differential_for_kernel(
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
         return True, notes
     finally:
+        unload_c11_library(lib)
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
