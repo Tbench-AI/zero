@@ -62,10 +62,25 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
         run: |
-          ! ./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
-          ! ./native/zeroc check examples/unsafe_barrier.zero --target cuda:sm90
-          ! ./native/zeroc check examples/unsafe_epsilon.zero --target cuda:sm90
-          ! ./native/zeroc check examples/unsafe_exp_overflow.zero --target cuda:sm90
+          must_fail() {
+            local code="$1"; shift
+            local out
+            if out=$("$@" 2>&1); then
+              echo "ERROR: expected failure [$code] but command succeeded: $*"
+              echo "$out"
+              exit 1
+            fi
+            if ! echo "$out" | grep -q "$code"; then
+              echo "ERROR: expected diagnostic $code from $*, got:"
+              echo "$out"
+              exit 1
+            fi
+            echo "Verified rejection [$code]: $*"
+          }
+          must_fail Z1001 ./native/zeroc check examples/unsafe_bounds.zero --target cuda:sm90
+          must_fail Z1401 ./native/zeroc check examples/unsafe_barrier.zero --target cuda:sm90
+          must_fail Z1301 ./native/zeroc check examples/unsafe_epsilon.zero --target cuda:sm90
+          must_fail Z1302 ./native/zeroc check examples/unsafe_exp_overflow.zero --target cuda:sm90
           cat <<'EOF' > /tmp/neg_race.zero
           T: const = 16
           @kernel(grid=(1,), block=(T,))
@@ -76,7 +91,7 @@ jobs:
               s[t] = x[t]
               y[t] = s[(t + 1) % T]
           EOF
-          ! ./native/zeroc check /tmp/neg_race.zero --target cuda:sm90
+          must_fail Z1402 ./native/zeroc check /tmp/neg_race.zero --target cuda:sm90
           cat <<'EOF' > /tmp/neg_mulloop.zero
           T: const = 64
           @kernel(grid=(1,), block=(T,))
@@ -88,7 +103,7 @@ jobs:
                   v = v * 2.0
               y[t] = exp(v)
           EOF
-          ! ./native/zeroc check /tmp/neg_mulloop.zero --target cuda:sm90
+          must_fail Z1302 ./native/zeroc check /tmp/neg_mulloop.zero --target cuda:sm90
           cat <<'EOF' > /tmp/neg_mma_align.zero
           TILE: const = 16
           @kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
@@ -97,7 +112,7 @@ jobs:
               requires(bounded(A, 4.0) and bounded(B, 4.0))
               mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
           EOF
-          ! ./native/zeroc check /tmp/neg_mma_align.zero --target cuda:sm90
+          must_fail Z1502 ./native/zeroc check /tmp/neg_mma_align.zero --target cuda:sm90
           cat <<'EOF' > /tmp/neg_mma_div.zero
           TILE: const = 16
           @kernel(grid=(ceildiv(N, TILE), ceildiv(M, TILE)), block=(64,))
@@ -107,7 +122,7 @@ jobs:
               if tid(0) < 32:
                   mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
           EOF
-          ! ./native/zeroc check /tmp/neg_mma_div.zero --target cuda:sm90
+          must_fail Z1401 ./native/zeroc check /tmp/neg_mma_div.zero --target cuda:sm90
           ./native/zeroc check kernels/gemm_wmma.zero --target all --json | grep -q '"passed":true'
       - name: Verify and build all 14 LLM kernels across all 6 hardware targets natively (zero Python)
         env:
@@ -159,12 +174,27 @@ jobs:
           echo "STAGE-3 FIXED-POINT SELF-HOSTING VERIFIED: Gen2 == Gen3 (0 bytes diff!)"
 
           # Stage-3 Gen2 (compiled by itself!) verifies real GPU kernels via libz3 & emits 5 hardware targets for MULTIPLE distinct kernels
+          s3_must_fail() {
+            local code="$1"; shift
+            local out
+            if out=$("$@" 2>&1); then
+              echo "ERROR: Stage-3 expected failure [$code] but succeeded: $*"
+              echo "$out"
+              exit 1
+            fi
+            if ! echo "$out" | grep -q "$code"; then
+              echo "ERROR: Stage-3 expected diagnostic $code from $*, got:"
+              echo "$out"
+              exit 1
+            fi
+            echo "Stage-3 verified rejection [$code]: $*"
+          }
           /tmp/zc_s3_gen2 check kernels/swiglu.zero
           /tmp/zc_s3_gen2 check kernels/adamw.zero
-          ! /tmp/zc_s3_gen2 check examples/unsafe_bounds.zero
-          ! /tmp/zc_s3_gen2 check examples/unsafe_barrier.zero
-          ! /tmp/zc_s3_gen2 check examples/unsafe_epsilon.zero
-          ! /tmp/zc_s3_gen2 check examples/unsafe_exp_overflow.zero
+          s3_must_fail Z1001 /tmp/zc_s3_gen2 check examples/unsafe_bounds.zero
+          s3_must_fail Z1401 /tmp/zc_s3_gen2 check examples/unsafe_barrier.zero
+          s3_must_fail Z1301 /tmp/zc_s3_gen2 check examples/unsafe_epsilon.zero
+          s3_must_fail Z1302 /tmp/zc_s3_gen2 check examples/unsafe_exp_overflow.zero
           /tmp/zc_s3_gen2 build kernels/swiglu.zero native_dist_build/stage3_gpu
           /tmp/zc_s3_gen2 build kernels/adamw.zero native_dist_build/stage3_gpu
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \

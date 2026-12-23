@@ -129,7 +129,7 @@ int main() {
         HIP_OK(hipMemcpy(d_bu, h_bu.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice));
         if (bench_op("swiglu_bf16", "N=4194304", (double)N * 5.0, (double)N * 6.0, 10, 50,
                      [&]() { return zero_launch_swiglu_bf16(N, d_bg, d_bu, d_bo, 0); }) != 0) return 1;
-        hipFree(d_bg); hipFree(d_bu); hipFree(d_bo);
+        HIP_OK(hipFree(d_bg)); HIP_OK(hipFree(d_bu)); HIP_OK(hipFree(d_bo));
     }
 
     {
@@ -140,7 +140,7 @@ int main() {
         HIP_OK(hipMemcpy(d_sx, h_sx.data(), RN * RD * sizeof(float), hipMemcpyHostToDevice));
         if (bench_op("softmax_vec4", "N=4096,D=4096", (double)RN * RD * 5.0, (double)(2 * RN * RD) * 4.0, 10, 50,
                      [&]() { return zero_launch_softmax_vec4(RN, RD, d_sx, d_sy, 0); }) != 0) return 1;
-        hipFree(d_sx); hipFree(d_sy);
+        HIP_OK(hipFree(d_sx)); HIP_OK(hipFree(d_sy));
     }
 
     {
@@ -155,7 +155,7 @@ int main() {
         HIP_OK(hipMemcpy(d_wb, h_wb.data(), WK * WN * sizeof(uint16_t), hipMemcpyHostToDevice));
         if (bench_op("gemm_wmma", "M=2048,N=2048,K=2048", 2.0 * WM * WN * WK, (double)(WM * WK + WK * WN) * 2.0 + (double)(WM * WN) * 4.0, 5, 30,
                      [&]() { return zero_launch_gemm_wmma(WM, WN, WK, d_wa, d_wb, d_wc, 0); }) != 0) return 1;
-        hipFree(d_wa); hipFree(d_wb); hipFree(d_wc);
+        HIP_OK(hipFree(d_wa)); HIP_OK(hipFree(d_wb)); HIP_OK(hipFree(d_wc));
     }
 
     {
@@ -171,7 +171,7 @@ int main() {
         HIP_OK(hipMemcpy(d_v, h_v.data(), S * D * sizeof(float), hipMemcpyHostToDevice));
         if (bench_op("flash_attn_v2", "S=1024,D=64", 2.0 * S * S * D, (double)(4 * S * D) * 4.0, 5, 30,
                      [&]() { return zero_launch_flash_attn_v2(S, 0.125f, d_q, d_k, d_v, d_o, 0); }) != 0) return 1;
-        hipFree(d_q); hipFree(d_k); hipFree(d_v); hipFree(d_o);
+        HIP_OK(hipFree(d_q)); HIP_OK(hipFree(d_k)); HIP_OK(hipFree(d_v)); HIP_OK(hipFree(d_o));
     }
     return 0;
 }

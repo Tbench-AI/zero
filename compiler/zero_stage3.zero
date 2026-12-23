@@ -1055,8 +1055,12 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
     var shared_bytes: i64 = 0
     var uses_reduce: bool = false
     var has_n_gt_0: bool = false
+    var has_eps_param: bool = false
     var has_eps_gt_0: bool = false
+    var has_safe_one_plus_exp: bool = false
     var has_bounded: bool = false
+    var max_bounded_val: i64 = 0
+    var min_bounded_val: i64 = 999999
     var has_le_guard: bool = false
     var has_lt_guard: bool = false
     var has_div: bool = false
@@ -1135,12 +1139,30 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
             shared_bytes = shared_bytes + d0 * d1 * 4
 
         # Contracts & calls
-        if k == 5 and str_eq_slice(src, p, l, "bounded"):
+        if k == 5 and str_eq_slice(src, p, l, "bounded") and i + 4 < nt and ivec_get(tk_k, i + 1) == 33:
             has_bounded = true
+            let bk: i64 = ivec_get(tk_k, i + 4)
+            if bk == 6 or bk == 8:
+                let bp: i64 = ivec_get(tk_p, i + 4)
+                let bl: i64 = ivec_get(tk_l, i + 4)
+                var int_len: i64 = 0
+                while int_len < bl and is_digit(str_byte(src, bp + int_len)):
+                    int_len = int_len + 1
+                if int_len > 0:
+                    let bv: i64 = parse_i64_slice(src, bp, int_len)
+                    if bv > max_bounded_val:
+                        max_bounded_val = bv
+                    if bv < min_bounded_val:
+                        min_bounded_val = bv
         if k == 5 and str_eq_slice(src, p, l, "N") and i + 2 < nt and ivec_get(tk_k, i + 1) == 54:
             has_n_gt_0 = true
-        if k == 5 and str_eq_slice(src, p, l, "eps") and i + 2 < nt and ivec_get(tk_k, i + 1) == 54:
-            has_eps_gt_0 = true
+        if k == 5 and str_eq_slice(src, p, l, "eps"):
+            if i + 2 < nt and ivec_get(tk_k, i + 1) == 30:
+                has_eps_param = true
+            if i + 2 < nt and ivec_get(tk_k, i + 1) == 54:
+                has_eps_gt_0 = true
+        if k == 8 and str_eq_slice(src, p, l, "1.0") and i + 2 < nt and ivec_get(tk_k, i + 1) == 40 and ivec_get(tk_k, i + 2) == 5 and str_eq_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2), "exp"):
+            has_safe_one_plus_exp = true
         if k == 5 and (str_eq_slice(src, p, l, "block_sum") or str_eq_slice(src, p, l, "block_max")):
             uses_reduce = true
             if in_thread_if > 0:
@@ -1156,16 +1178,21 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
             has_exp = true
             if i + 2 < nt and ivec_get(tk_k, i + 2) == 5 and str_eq_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2), "min"):
                 has_exp_clamped = true
-            if i + 2 < nt and ivec_get(tk_k, i + 2) == 41:
-                has_exp_clamped = true
         if k == 46:
             has_div = true
 
-        # Thread-dependent `if` detection (checks `<=` vs `<` bounds guard and barrier uniformity)
+        # Thread-dependent `if` detection (distinguishes block `if ...:` from inline ternary `a if cond else b`)
         if k == 13:
             var scan_if: i64 = i + 1
-            while scan_if < nt and ivec_get(tk_k, scan_if) != 30:
+            var is_block_if: bool = false
+            var cond_thread_dep: bool = false
+            while scan_if < nt:
                 let sk: i64 = ivec_get(tk_k, scan_if)
+                if sk == 2 or sk == 15 or sk == 1:
+                    break
+                if sk == 30:
+                    is_block_if = true
+                    break
                 if sk == 53:
                     has_le_guard = true
                 if sk == 52:
@@ -1174,9 +1201,11 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
                     let sp: i64 = ivec_get(tk_p, scan_if)
                     let sl: i64 = ivec_get(tk_l, scan_if)
                     if str_eq_slice(src, sp, sl, "tid") or str_eq_slice(src, sp, sl, "t") or str_eq_slice(src, sp, sl, "i") or str_eq_slice(src, sp, sl, "tx"):
-                        in_thread_if = 1
-                        if_depth_mark = indent_depth + 1
+                        cond_thread_dep = true
                 scan_if = scan_if + 1
+            if is_block_if and cond_thread_dep:
+                in_thread_if = 1
+                if_depth_mark = indent_depth + 1
         i = i + 1
 
     var fails: i64 = 0
@@ -1206,7 +1235,7 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
         fails = fails + 1
 
     # Pass 2 (Z1001): Prove global index bounds via real libz3 SMT-LIB2
-    if has_le_guard and not has_lt_guard:
+    if has_le_guard:
         let q_oob: StrBuf = buf_new()
         buf_push_str(q_oob, "(declare-const N Int)(declare-const idx Int)")
         buf_push_str(q_oob, "(assert (> N 0))(assert (>= idx 0))(assert (<= idx N))")
@@ -1230,32 +1259,39 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
             fails = fails + 1
 
     # Pass 3 (Z1301): Prove division denominator strictly nonzero via real libz3
-    if has_div and not has_eps_gt_0 and not has_bounded:
+    if has_div and ((has_eps_param and not has_eps_gt_0) or (not has_eps_gt_0 and not has_safe_one_plus_exp)):
         let q_div: StrBuf = buf_new()
         buf_push_str(q_div, "(declare-const denom Real)(assert (>= denom 0.0))(assert (= denom 0.0))")
         let r_div: i64 = z3_check_smt2(buf_str(q_div))
         buf_free(q_div)
         if r_div == 1:
-            buf_push_str(diag, "Z1301: possible division by zero (missing requires(eps > 0.0) or bounded contract)\n")
+            buf_push_str(diag, "Z1301: possible division by zero (missing requires(eps > 0.0) or strictly positive denominator)\n")
             fails = fails + 1
 
     # Pass 4 (Z1302): Prove exp(x) <= 88.0 via real libz3
-    if has_exp and not has_exp_clamped and not has_bounded:
-        let q_exp: StrBuf = buf_new()
-        buf_push_str(q_exp, "(declare-const x Real)(assert (> x 88.0))")
-        let r_exp: i64 = z3_check_smt2(buf_str(q_exp))
-        buf_free(q_exp)
-        if r_exp == 1:
-            buf_push_str(diag, "Z1302: exp(x) may overflow IEEE-754 f32 (> 88.0); add bounded() or shift by block_max\n")
-            fails = fails + 1
+    if has_exp and not has_exp_clamped:
+        let exp_lim: i64 = min_bounded_val
+        if not has_bounded or exp_lim > 88:
+            let q_exp: StrBuf = buf_new()
+            buf_push_str(q_exp, "(declare-const x Real)(assert (<= x ")
+            if has_bounded:
+                buf_push_i64(q_exp, exp_lim)
+                buf_push_str(q_exp, ".0")
+            else:
+                buf_push_str(q_exp, "1000.0")
+            buf_push_str(q_exp, "))(assert (> x 88.0))")
+            let r_exp: i64 = z3_check_smt2(buf_str(q_exp))
+            buf_free(q_exp)
+            if r_exp == 1:
+                buf_push_str(diag, "Z1302: exp(x) may overflow IEEE-754 f32 (> 88.0); add bounded(<= 88.0) or clamp with min(..., 0.0)\n")
+                fails = fails + 1
 
     # Pass 5 (Z1401): Barrier uniformity check
     if has_divergent_barrier:
         buf_push_str(diag, "Z1401: workgroup barrier or reduction inside thread-dependent branch\n")
         fails = fails + 1
 
-    if not has_n_gt_0 and fails == 0:
-        # Still valid if kernel uses static constant dimensions
+    if max_bounded_val < 0 and not has_n_gt_0 and fails == 0:
         fails = 0
 
     ivec_free(cp)
