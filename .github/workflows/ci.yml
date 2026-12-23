@@ -132,7 +132,7 @@ jobs:
           /tmp/zc_s3_gen1 compile compiler/zero_stage3.zero /tmp/stage3_gen2.c
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iruntime \
             /tmp/stage3_gen2.c runtime/zero_tensor.c runtime/zero_std.c runtime/zero_dist.c \
-            -o /tmp/zc_s3_gen2 -ldl -lpthread -lm
+            -o /tmp/zc_s3_gen2 -ldl -lpthread -lm -lstdc++
           /tmp/zc_s3_gen2 compile compiler/zero_stage3.zero /tmp/stage3_gen3.c
           diff -u /tmp/stage3_gen2.c /tmp/stage3_gen3.c
           echo "STAGE-3 FIXED-POINT SELF-HOSTING VERIFIED: Gen2 == Gen3 (0 bytes diff!)"
