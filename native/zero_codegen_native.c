@@ -1450,9 +1450,9 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     }
     if (k->uses_block_sum) {
         if (is_cuda) {
-            fputs("__device__ __forceinline__ float zero_subgroup_sum(float v) { #pragma unroll\n    for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d, 32); return v; }\n", out);
+            fputs("__device__ __forceinline__ float zero_subgroup_sum(float v) {\n    #pragma unroll\n    for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d, 32);\n    return v;\n}\n", out);
         } else {
-            fputs("__device__ __forceinline__ float zero_subgroup_sum(float v) { #pragma unroll\n    for (int d = 32; d > 0; d >>= 1) v += __shfl_down(v, d, 64); return v; }\n", out);
+            fputs("__device__ __forceinline__ float zero_subgroup_sum(float v) {\n    #pragma unroll\n    for (int d = 32; d > 0; d >>= 1) v += __shfl_down(v, d, 64);\n    return v;\n}\n", out);
         }
         fputs(
             "template<int BLOCK, int W>\n__device__ __forceinline__ float zero_block_sum(float v, float* scratch) {\n"
@@ -1467,9 +1467,9 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     }
     if (k->uses_block_max) {
         if (is_cuda) {
-            fputs("__device__ __forceinline__ float zero_subgroup_max(float v) { #pragma unroll\n    for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, d, 32)); return v; }\n", out);
+            fputs("__device__ __forceinline__ float zero_subgroup_max(float v) {\n    #pragma unroll\n    for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, d, 32));\n    return v;\n}\n", out);
         } else {
-            fputs("__device__ __forceinline__ float zero_subgroup_max(float v) { #pragma unroll\n    for (int d = 32; d > 0; d >>= 1) v = fmaxf(v, __shfl_down(v, d, 64)); return v; }\n", out);
+            fputs("__device__ __forceinline__ float zero_subgroup_max(float v) {\n    #pragma unroll\n    for (int d = 32; d > 0; d >>= 1) v = fmaxf(v, __shfl_down(v, d, 64));\n    return v;\n}\n", out);
         }
         fputs(
             "template<int BLOCK, int W>\n__device__ __forceinline__ float zero_block_max(float v, float* scratch) {\n"
