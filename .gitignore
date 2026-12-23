@@ -12,3 +12,4 @@ native/zeroc.exe
 *.zero_gen.c
 *.zero_bin
 *.zero_bin.exe
+*.pdb
