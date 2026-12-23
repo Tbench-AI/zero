@@ -22,6 +22,26 @@ All functions below compile directly to zero-dependency C11 (`runtime/zero_tenso
 | `tensor_set` | `(t: Tensor\|BF16\|FP16, i: i64, v: f32) -> void` | Bounds-checked element write; rounds `f32` to `bf16`/`fp16` when needed |
 | `tensor_len` | `(t: Tensor\|BF16\|FP16) -> i64` | Returns total element count (`numel`) |
 | `tensor_free` | `(t: Tensor\|BF16\|FP16) -> void` | Releases underlying heap storage |
+| `tensor_zeros` / `tensor_ones` | `(n: i64) -> Tensor` | Allocates zero- or one-filled 16-byte aligned `f32` tensor |
+| `tensor_copy` | `(dst: Tensor, src: Tensor) -> i32` | Copies elements between tensors (converting `f32`/`bf16`/`fp16` automatically) |
+| `tensor_sum` / `tensor_max` / `tensor_l2_norm` | `(t: Tensor) -> f32` | Native C11 sum, max, and L2 norm reductions |
+| `tensor_dot` | `(a: Tensor, b: Tensor) -> f32` | Native FP64-accumulated dot product |
+| `tensor_add` / `tensor_mul` | `(a: Tensor, b: Tensor, out: Tensor) -> i32` | Elementwise tensor addition and multiplication |
+| `tensor_scale` | `(a: Tensor, alpha: f32, out: Tensor) -> i32` | Scales every element of `a` by `alpha` into `out` |
+| `tensor_matmul` | `(a, b, out: Tensor, m, n, k: i64) -> i32` | Row-major `[m,k] x [k,n] -> [m,n]` matrix multiplication |
+| `tensor_save` / `tensor_load` | `(t, path) -> i32` / `(path: str) -> Tensor` | Portable binary `.zt` tensor persistence |
+
+### 1.6 Native TCP Networking, HTTP/1.1, JSON, OS, Z3 FFI & Live Collectives (`runtime/zero_std.c`, `runtime/zero_dist.c`)
+| Function | Signature | Behavior |
+|---|---|---|
+| `tcp_listen` / `tcp_local_port` / `tcp_accept` | `(port: i64) -> i64`, `(fd: i64) -> i64` | Bind loopback TCP listener (`port=0` for ephemeral), query port, accept peer |
+| `tcp_connect` / `tcp_send` / `tcp_recv` / `tcp_close` | `(host: str, port: i64) -> i64`, etc. | Cross-platform POSIX/Winsock2 TCP client I/O |
+| `http_get` / `http_post` / `http_respond` | `(host, port, path[, body]) -> str` / `(fd, status, ctype, body) -> i32` | Zero-dependency HTTP/1.1 client and server responder |
+| `json_has_key` / `json_get_str` / `json_get_i64` / `json_escape` | `(json: str, key: str) -> bool\|str\|i64` | Native JSON field extractor and string escaper |
+| `env_get` / `dir_create` / `exec_cmd` | `(name/path/cmd: str) -> str\|i32` | Environment variables, recursive directory creation, process execution |
+| `z3_check_smt2` / `z3_last_model` | `(smt2: str) -> i64` / `() -> str` | Live `libz3` SMT-LIB2 check directly from Zero (`0=unsat`, `1=sat`, `2=unknown`, `-1=err`) |
+| `dist_allreduce_avg` / `dist_allreduce_sum` | `(host, port, [weight,] tensor) -> i32` | Live cross-vendor TCP All-Reduce over `zero_tensor_t` (`runtime/zero_dist.c`) |
+| `dist_broadcast` / `dist_barrier` / `dist_diloco_step` | `(host, port, ...) -> i32` | Live TCP root broadcast, barrier sync, and DiLoCo outer Nesterov optimizer step |
 
 ### 1.2 Dynamic String Buffer (`StrBuf`)
 | Function | Signature | Behavior |
@@ -112,5 +132,8 @@ Install with `pip install -e ".[verify,test]"`.
 | `zero bench <file.zero>` | `--warmup`, `--iters`, `--cpu-subgroup` | Reproducible local CPU C11 latency & arithmetic-intensity benchmarks |
 | `zero eval <file.zero>` | `--target`, `--timeout-ms` | Deterministic RLVR proof-oracle evaluation for candidate AI-generated `.zero` kernels |
 | `zero lsp` | `--target` | Start stdio JSON-RPC 2.0 Language Server for live Z3 diagnostics in VS Code / Cursor |
+| `zero pkg init <name>` | `--dir`, `--entry` | Scaffold a `zero.toml` manifest for a proof-carrying Zero kernel package |
 | `zero pkg pack <src> <build_dir>` | — | Create `zero.pkg.json` manifest with SHA-256 hashes over emitted artifacts and `.smt2` proofs |
 | `zero pkg verify <bundle_dir>` | `--timeout-ms` | Verify SHA-256 digests and replay every bundled `.smt2` certificate in Z3 |
+| `zero pkg install <bundle_dir>` | `--registry-dir`, `--lockfile`, `--timeout-ms` | Verify SHA-256 + live Z3 proofs, refuse tampered bundles, install into `.zero_packages/`, pin `zero.lock.json` |
+| `zero pkg list` | `--lockfile` | List all proof-verified installed Zero packages from `zero.lock.json` |

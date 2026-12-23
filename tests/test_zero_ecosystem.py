@@ -256,6 +256,36 @@ def test_zero_eval_sdk_and_bench_and_pkg_bundle(tmp_path: Path) -> None:
     assert not v_tampered["passed"] and any("swiglu.sm90.cu" in e for e in v_tampered["hash_errors"])
 
 
+def test_zero_pkg_init_install_list_and_tamper_refusal(tmp_path: Path) -> None:
+    from tbench_zero.pkg import init_package, install_bundle, list_installed_packages
+
+    # 1. Scaffold zero.toml via `zero pkg init`
+    proj = tmp_path / "my_kernels"
+    assert cli_main(["pkg", "init", "my-attn", "--dir", str(proj)]) == 0
+    toml_txt = (proj / "zero.toml").read_text(encoding="utf-8")
+    assert 'name = "my-attn"' in toml_txt and 'license = "Apache-2.0"' in toml_txt
+
+    # 2. Build, pack, install into isolated registry + zero.lock.json, and list
+    bld = tmp_path / "swiglu_pkg"
+    reg = tmp_path / ".zero_packages"
+    lock = tmp_path / "zero.lock.json"
+    assert cli_main(["build", str(KERNELS_DIR / "swiglu.zero"), "--target", "all", "--out", str(bld)]) == 0
+    assert cli_main(["pkg", "pack", str(KERNELS_DIR / "swiglu.zero"), str(bld)]) == 0
+    inst = install_bundle(bld, registry_dir=reg, lockfile_path=lock)
+    assert inst["installed"] is True and inst["name"] == "swiglu" and inst["replayed_smt2"] > 0
+    assert (reg / "swiglu" / "zero.pkg.json").is_file()
+    assert lock.is_file()
+
+    listed = list_installed_packages(lockfile_path=lock)
+    assert listed["count"] == 1 and listed["packages"][0]["name"] == "swiglu"
+
+    # 3. Tampered bundle MUST be refused by `install_bundle`
+    bad_file = bld / "swiglu.sm90.cu"
+    bad_file.write_text(bad_file.read_text(encoding="utf-8") + "\n// bad\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Refusing to install unverified"):
+        install_bundle(bld, registry_dir=reg, lockfile_path=lock)
+
+
 def test_soundness_regressions_nested_reduce_and_loop_widening() -> None:
     from tbench_zero.diagnostics import ZeroError
 

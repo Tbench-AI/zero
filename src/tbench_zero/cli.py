@@ -39,7 +39,7 @@ from .interpreter import (
 )
 from .ir import KernelIR, pretty_print_kernel
 from .lsp import run_lsp_server
-from .pkg import pack_bundle, verify_bundle
+from .pkg import init_package, install_bundle, list_installed_packages, pack_bundle, verify_bundle
 from .targets import resolve_targets
 from .verify import verify_module
 
@@ -592,6 +592,10 @@ def _cmd_lsp(args: argparse.Namespace) -> int:
 
 
 def _cmd_pkg(args: argparse.Namespace) -> int:
+    if args.pkg_cmd == "init":
+        toml = init_package(args.name, Path(args.dir), entry=args.entry)
+        sys.stdout.write(f"ZERO  Initialized Zero package manifest -> {toml}\n")
+        return 0
     if args.pkg_cmd == "pack":
         manifest = pack_bundle(Path(args.source), Path(args.build_dir))
         sys.stdout.write(f"ZERO  Packed proof-carrying bundle -> {manifest}\n")
@@ -600,6 +604,19 @@ def _cmd_pkg(args: argparse.Namespace) -> int:
         res = verify_bundle(Path(args.bundle_dir), timeout_ms=args.timeout_ms)
         sys.stdout.write(json.dumps(res, indent=2) + "\n")
         return 0 if res["passed"] else 1
+    if args.pkg_cmd == "install":
+        res = install_bundle(
+            Path(args.bundle_dir),
+            registry_dir=Path(args.registry_dir) if args.registry_dir else None,
+            lockfile_path=Path(args.lockfile) if args.lockfile else None,
+            timeout_ms=args.timeout_ms,
+        )
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+        return 0
+    if args.pkg_cmd == "list":
+        res = list_installed_packages(lockfile_path=Path(args.lockfile) if args.lockfile else None)
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+        return 0
     return 2
 
 
@@ -682,14 +699,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_lsp.add_argument("--target", default="cuda:sm90,hip:gfx942")
     p_lsp.set_defaults(func=_cmd_lsp)
 
-    p_pkg = sub.add_parser("pkg", help="Pack and replay-verify proof-carrying Zero kernel bundles.")
+    p_pkg = sub.add_parser("pkg", help="Manage proof-carrying Zero kernel packages (init, pack, verify, install, list).")
     pkg_sub = p_pkg.add_subparsers(dest="pkg_cmd", required=True)
+    p_pi = pkg_sub.add_parser("init", help="Scaffold a zero.toml package manifest.")
+    p_pi.add_argument("name", help="Package name.")
+    p_pi.add_argument("--dir", default=".", help="Target directory (default: current directory).")
+    p_pi.add_argument("--entry", default="kernels/main.zero", help="Entry .zero file.")
     p_pk = pkg_sub.add_parser("pack", help="Create zero.pkg.json manifest with SHA-256 hashes over build artifacts and .smt2 proofs.")
     p_pk.add_argument("source", help="Original .zero source file.")
     p_pk.add_argument("build_dir", help="Build directory produced by `zero build`.")
     p_pv = pkg_sub.add_parser("verify", help="Verify SHA-256 digests and replay every bundled .smt2 certificate in Z3.")
     p_pv.add_argument("bundle_dir", help="Directory containing zero.pkg.json and proofs/.")
     p_pv.add_argument("--timeout-ms", type=int, default=3000)
+    p_pin = pkg_sub.add_parser("install", help="Verify SHA-256 + Z3 proofs, install into .zero_packages/, and update zero.lock.json.")
+    p_pin.add_argument("bundle_dir", help="Path to a packed proof-carrying Zero package directory.")
+    p_pin.add_argument("--registry-dir", help="Optional target package directory (default: .zero_packages).")
+    p_pin.add_argument("--lockfile", help="Optional lockfile path (default: zero.lock.json).")
+    p_pin.add_argument("--timeout-ms", type=int, default=3000)
+    p_pls = pkg_sub.add_parser("list", help="List installed proof-verified Zero packages from zero.lock.json.")
+    p_pls.add_argument("--lockfile", help="Optional lockfile path (default: zero.lock.json).")
     p_pkg.set_defaults(func=_cmd_pkg)
 
     return parser

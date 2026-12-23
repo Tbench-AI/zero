@@ -344,12 +344,12 @@ int main(int argc, char **argv) {
         char cmdline[2048];
 #if defined(_WIN32)
         snprintf(cmdline, sizeof(cmdline),
-                 "%s -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -I\"%s\" \"%s\" \"%s/zero_tensor.c\" -o \"%s\"",
-                 cc, runtime_dir, c_tmp, runtime_dir, exe_tmp);
+                 "%s -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -I\"%s\" \"%s\" \"%s/zero_tensor.c\" \"%s/zero_std.c\" \"%s/zero_dist.c\" -o \"%s\" -lws2_32",
+                 cc, runtime_dir, c_tmp, runtime_dir, runtime_dir, runtime_dir, exe_tmp);
 #else
         snprintf(cmdline, sizeof(cmdline),
-                 "%s -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -I\"%s\" \"%s\" \"%s/zero_tensor.c\" -o \"%s\" -lm",
-                 cc, runtime_dir, c_tmp, runtime_dir, exe_tmp);
+                 "%s -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -I\"%s\" \"%s\" \"%s/zero_tensor.c\" \"%s/zero_std.c\" \"%s/zero_dist.c\" -o \"%s\" -ldl -lpthread -lm",
+                 cc, runtime_dir, c_tmp, runtime_dir, runtime_dir, runtime_dir, exe_tmp);
 #endif
         int rc = system(cmdline);
         if (!emit_c) remove(c_tmp);

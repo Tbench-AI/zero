@@ -43,7 +43,7 @@ jobs:
           path: dist_build/
 
   native-zeroc-compiler:
-    name: Stage-2 Native Zero Compiler (zeroc C11 + libz3 + Zero-in-Zero Bootstrap, zero Python)
+    name: Stage-3 Native Zero Compiler + Stdlib + TCP Collectives + Fixed-Point Self-Hosting
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,12 +103,21 @@ jobs:
             clang -std=c11 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined \
               -Inative_dist_build -c "$cfile" -o "${cfile%.c}.o"
           done
-      - name: Run Tier-1/Tier-2 native apps + Stage-2 Zero-in-Zero Compiler Bootstrap
+      - name: Run Native Stdlib (ND-Tensor/TCP/HTTP/JSON/Z3), Live TCP Collectives & Stage-3 Fixed-Point Self-Hosting Bootstrap
         env:
           ASAN_OPTIONS: detect_leaks=0
         run: |
           ./native/zeroc run examples/native_ai_app.zero --cc clang --runtime runtime
           ./native/zeroc run examples/selfhost_lexer.zero --cc clang --runtime runtime
+          ./native/zeroc run examples/native_stdlib_demo.zero --cc clang --runtime runtime
+
+          # Live multi-worker C11 TCP Collective Runtime (3 heterogeneous workers: All-Reduce Avg/Sum, Broadcast, Barrier)
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iruntime \
+            tests/test_zero_dist_native.c runtime/zero_tensor.c runtime/zero_std.c runtime/zero_dist.c \
+            -o /tmp/test_zero_dist_native -ldl -lpthread -lm
+          /tmp/test_zero_dist_native
+
+          # Stage-2 Zero-in-Zero compiler bootstrap
           ./native/zeroc compile examples/selfhost_compiler.zero -o /tmp/selfhost_zc --cc clang --runtime runtime
           /tmp/selfhost_zc
           /tmp/selfhost_zc examples/bootstrap_target.zero /tmp/bootstrapped.c
@@ -116,6 +125,27 @@ jobs:
           OUT=$(/tmp/bootstrapped_bin)
           echo "$OUT"
           test "$(echo "$OUT" | tr '\n' ' ' | xargs)" = "55 55"
+
+          # Stage-3 TRUE FIXED-POINT SELF-HOSTING BOOTSTRAP (Gen1 -> Gen2 -> Gen3, byte-identical!)
+          ./native/zeroc compile compiler/zero_stage3.zero -o /tmp/zc_s3_gen1 --cc clang --runtime runtime
+          /tmp/zc_s3_gen1
+          /tmp/zc_s3_gen1 compile compiler/zero_stage3.zero /tmp/stage3_gen2.c
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iruntime \
+            /tmp/stage3_gen2.c runtime/zero_tensor.c runtime/zero_std.c runtime/zero_dist.c \
+            -o /tmp/zc_s3_gen2 -ldl -lpthread -lm
+          /tmp/zc_s3_gen2 compile compiler/zero_stage3.zero /tmp/stage3_gen3.c
+          diff -u /tmp/stage3_gen2.c /tmp/stage3_gen3.c
+          echo "STAGE-3 FIXED-POINT SELF-HOSTING VERIFIED: Gen2 == Gen3 (0 bytes diff!)"
+
+          # Stage-3 Gen2 (compiled by itself!) verifies real GPU kernels via libz3 & emits 5 hardware targets
+          /tmp/zc_s3_gen2 check kernels/swiglu.zero
+          ! /tmp/zc_s3_gen2 check examples/unsafe_bounds.zero
+          ! /tmp/zc_s3_gen2 check examples/unsafe_barrier.zero
+          ! /tmp/zc_s3_gen2 check examples/unsafe_epsilon.zero
+          ! /tmp/zc_s3_gen2 check examples/unsafe_exp_overflow.zero
+          /tmp/zc_s3_gen2 build kernels/swiglu.zero native_dist_build/stage3_gpu
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -Inative_dist_build/stage3_gpu -c native_dist_build/stage3_gpu/swiglu.c -o /tmp/s3_swiglu.o
       - name: Upload native zeroc-emitted GPU sources for all 4 real vendor compiler jobs
         uses: actions/upload-artifact@v4
         with:
@@ -196,6 +226,7 @@ jobs:
     container:
       image: nvidia/cuda:12.8.0-devel-ubuntu22.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: zero-generated-sources
@@ -204,21 +235,26 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 10 CUDA kernels (both Stage-0 Python and Stage-2 native zeroc) for sm_90 and sm_100
+      - name: Compile all 10 CUDA kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real CUDA benchmark harness
         run: |
           nvcc --version
-          for dir in dist_build native_dist_build; do
+          for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
             echo "=== CUDA compiling $dir ==="
             for f in "$dir"/*.sm90.cu; do
+              [ -f "$f" ] || continue
               echo "nvcc sm_90: $f"
               nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
             done
             for f in "$dir"/*.sm100.cu; do
+              [ -f "$f" ] || continue
               echo "nvcc sm_100: $f"
               nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
             done
           done
-          ls -lh dist_build/*.o native_dist_build/*.o
+          nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false \
+            benchmarks/cuda_bench.cu native_dist_build/swiglu.sm90.cu native_dist_build/add_rms.sm90.cu \
+            native_dist_build/softmax.sm90.cu native_dist_build/gemm.sm90.cu -o /tmp/cuda_bench
+          ls -lh dist_build/*.o native_dist_build/*.o /tmp/cuda_bench
 
   hip-compile:
     name: AMD ROCm HIP Compile (gfx942 MI300X, Python + Native zeroc)
@@ -227,6 +263,7 @@ jobs:
     container:
       image: rocm/dev-ubuntu-22.04:6.4.3
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: zero-generated-sources
@@ -235,17 +272,21 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 10 HIP kernels (both Stage-0 Python and Stage-2 native zeroc) for AMD MI300X gfx942
+      - name: Compile all 10 HIP kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real HIP benchmark harness
         run: |
           /opt/rocm/bin/hipcc --version
-          for dir in dist_build native_dist_build; do
+          for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
             echo "=== HIP compiling $dir ==="
             for f in "$dir"/*.gfx942.hip; do
+              [ -f "$f" ] || continue
               echo "hipcc gfx942: $f"
               HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off -c "$f" -o "${f%.hip}.o"
             done
           done
-          ls -lh dist_build/*.o native_dist_build/*.o
+          HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off \
+            benchmarks/hip_bench.hip native_dist_build/swiglu.gfx942.hip native_dist_build/add_rms.gfx942.hip \
+            native_dist_build/softmax.gfx942.hip native_dist_build/gemm.gfx942.hip -o /tmp/hip_bench
+          ls -lh dist_build/*.o native_dist_build/*.o /tmp/hip_bench
 
   vulkan-spirv-compile:
     name: Vulkan SPIR-V Compile (glslangValidator, Python + Native zeroc)
@@ -261,17 +302,18 @@ jobs:
           name: native-zero-generated-sources
           path: native_dist_build
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools
-      - name: Compile all 10 Vulkan GLSL 4.50 compute shaders (Python + Native zeroc) to SPIR-V
+      - name: Compile all 10 Vulkan GLSL 4.50 compute shaders (Stage-0 + Stage-2 + Stage-3) to SPIR-V
         run: |
           glslangValidator --version
-          for dir in dist_build native_dist_build; do
+          for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
             echo "=== Vulkan SPIR-V compiling $dir ==="
             for f in "$dir"/*.comp; do
+              [ -f "$f" ] || continue
               echo "glslangValidator -V: $f"
               glslangValidator -V "$f" -o "${f%.comp}.spv"
             done
           done
-          ls -lh dist_build/*.spv native_dist_build/*.spv
+          ls -lh dist_build/*.spv native_dist_build/*.spv native_dist_build/stage3_gpu/*.spv
 
   metal-compile:
     name: Apple Silicon Metal Compile (xcrun metal, Python + Native zeroc)

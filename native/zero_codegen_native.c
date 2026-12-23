@@ -638,22 +638,39 @@ static zc_type_t infer_host_expr_ty(const zc_emit_ctx_t *ec, const zc_expr_t *e,
         return ZTY_I64;
     }
     if (e->kind == ZEX_CALL) {
-        if (strcmp(e->name, "tensor_f32") == 0) return ZTY_TENSOR_F32;
+        if (strcmp(e->name, "tensor_f32") == 0 || strcmp(e->name, "tensor_zeros") == 0 ||
+            strcmp(e->name, "tensor_ones") == 0 || strcmp(e->name, "tensor_load") == 0) return ZTY_TENSOR_F32;
         if (strcmp(e->name, "tensor_bf16") == 0) return ZTY_TENSOR_BF16;
         if (strcmp(e->name, "tensor_fp16") == 0) return ZTY_TENSOR_FP16;
         if (strcmp(e->name, "buf_new") == 0) return ZTY_STRBUF;
         if (strcmp(e->name, "ivec_new") == 0) return ZTY_IVEC;
-        if (strcmp(e->name, "buf_str") == 0 || strcmp(e->name, "file_read") == 0 || strcmp(e->name, "args_get") == 0) return ZTY_STR;
-        if (strcmp(e->name, "str_eq") == 0 || strcmp(e->name, "str_eq_slice") == 0 || strcmp(e->name, "str_slice_eq") == 0) return ZTY_BOOL;
-        if (strcmp(e->name, "file_write") == 0 || strcmp(e->name, "i32") == 0) return ZTY_I32;
-        if (strcmp(e->name, "tensor_get") == 0 || strcmp(e->name, "f32") == 0 ||
+        if (strcmp(e->name, "buf_str") == 0 || strcmp(e->name, "file_read") == 0 || strcmp(e->name, "args_get") == 0 ||
+            strcmp(e->name, "tcp_recv") == 0 || strcmp(e->name, "http_get") == 0 || strcmp(e->name, "http_post") == 0 ||
+            strcmp(e->name, "json_get_str") == 0 || strcmp(e->name, "json_escape") == 0 ||
+            strcmp(e->name, "env_get") == 0 || strcmp(e->name, "z3_last_model") == 0) return ZTY_STR;
+        if (strcmp(e->name, "str_eq") == 0 || strcmp(e->name, "str_eq_slice") == 0 ||
+            strcmp(e->name, "str_slice_eq") == 0 || strcmp(e->name, "json_has_key") == 0) return ZTY_BOOL;
+        if (strcmp(e->name, "file_write") == 0 || strcmp(e->name, "i32") == 0 ||
+            strcmp(e->name, "http_respond") == 0 || strcmp(e->name, "dir_create") == 0 ||
+            strcmp(e->name, "exec_cmd") == 0 || strcmp(e->name, "tensor_copy") == 0 ||
+            strcmp(e->name, "tensor_add") == 0 || strcmp(e->name, "tensor_mul") == 0 ||
+            strcmp(e->name, "tensor_scale") == 0 || strcmp(e->name, "tensor_matmul") == 0 ||
+            strcmp(e->name, "tensor_save") == 0 || strcmp(e->name, "dist_allreduce_avg") == 0 ||
+            strcmp(e->name, "dist_allreduce_sum") == 0 || strcmp(e->name, "dist_broadcast") == 0 ||
+            strcmp(e->name, "dist_barrier") == 0 || strcmp(e->name, "dist_diloco_step") == 0) return ZTY_I32;
+        if (strcmp(e->name, "tensor_get") == 0 || strcmp(e->name, "tensor_sum") == 0 ||
+            strcmp(e->name, "tensor_max") == 0 || strcmp(e->name, "tensor_dot") == 0 ||
+            strcmp(e->name, "tensor_l2_norm") == 0 || strcmp(e->name, "f32") == 0 ||
             strcmp(e->name, "sqrt") == 0 || strcmp(e->name, "exp") == 0 || strcmp(e->name, "log") == 0 ||
             strcmp(e->name, "sin") == 0 || strcmp(e->name, "cos") == 0 || strcmp(e->name, "abs") == 0 ||
             strcmp(e->name, "max") == 0 || strcmp(e->name, "min") == 0) return ZTY_F32;
         if (strcmp(e->name, "tensor_len") == 0 || strcmp(e->name, "str_len") == 0 ||
             strcmp(e->name, "str_byte") == 0 || strcmp(e->name, "ivec_get") == 0 ||
             strcmp(e->name, "ivec_len") == 0 || strcmp(e->name, "args_count") == 0 ||
-            strcmp(e->name, "i64") == 0) return ZTY_I64;
+            strcmp(e->name, "i64") == 0 || strcmp(e->name, "tcp_listen") == 0 ||
+            strcmp(e->name, "tcp_local_port") == 0 || strcmp(e->name, "tcp_accept") == 0 ||
+            strcmp(e->name, "tcp_connect") == 0 || strcmp(e->name, "tcp_send") == 0 ||
+            strcmp(e->name, "json_get_i64") == 0 || strcmp(e->name, "z3_check_smt2") == 0) return ZTY_I64;
         if (zc_find_struct(ec->mod, e->name)) {
             if (sname_out && sn_cap > 0) snprintf(sname_out, sn_cap, "%s", e->name);
             return ZTY_STRUCT;
@@ -838,6 +855,132 @@ static void emit_host_expr(const zc_emit_ctx_t *ec, const zc_expr_t *e, FILE *ou
         if (strcmp(e->name, "tensor_free") == 0 && e->n_args == 1) {
             fputs("zero_tensor_free(&(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
         }
+        /* Rich ND-Tensor math & persistence builtins */
+        if (strcmp(e->name, "tensor_zeros") == 0 && e->n_args == 1) {
+            fputs("zero_nc_make_tensor(ZERO_DTYPE_F32, (uint64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_ones") == 0 && e->n_args == 1) {
+            fputs("zero_nc_make_tensor_filled(ZERO_DTYPE_F32, (uint64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("), 1.0f)", out); return;
+        }
+        if (strcmp(e->name, "tensor_copy") == 0 && e->n_args == 2) {
+            fputs("zero_tensor_copy(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), &(", out); emit_host_expr(ec, e->args[1], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_sum") == 0 && e->n_args == 1) {
+            fputs("zero_tensor_sum_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_max") == 0 && e->n_args == 1) {
+            fputs("zero_tensor_max_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_dot") == 0 && e->n_args == 2) {
+            fputs("zero_tensor_dot_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), &(", out); emit_host_expr(ec, e->args[1], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_l2_norm") == 0 && e->n_args == 1) {
+            fputs("zero_tensor_l2_norm_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_add") == 0 && e->n_args == 3) {
+            fputs("zero_tensor_add_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), &(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), &(", out); emit_host_expr(ec, e->args[2], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_mul") == 0 && e->n_args == 3) {
+            fputs("zero_tensor_mul_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), &(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), &(", out); emit_host_expr(ec, e->args[2], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_scale") == 0 && e->n_args == 3) {
+            fputs("zero_tensor_scale_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), (float)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), &(", out); emit_host_expr(ec, e->args[2], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_matmul") == 0 && e->n_args == 6) {
+            fputs("zero_tensor_matmul_f32(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), &(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), &(", out); emit_host_expr(ec, e->args[2], out); fputs("), (uint64_t)(", out); emit_host_expr(ec, e->args[3], out);
+            fputs("), (uint64_t)(", out); emit_host_expr(ec, e->args[4], out); fputs("), (uint64_t)(", out); emit_host_expr(ec, e->args[5], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tensor_save") == 0 && e->n_args == 2) {
+            fputs("zero_tensor_save(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), ", out); emit_host_expr(ec, e->args[1], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "tensor_load") == 0 && e->n_args == 1) {
+            fputs("zero_nc_load_tensor(", out); emit_host_expr(ec, e->args[0], out); fputc(')', out); return;
+        }
+        /* Native TCP / HTTP / JSON / OS / Z3 FFI / Collective builtins */
+        if (strcmp(e->name, "tcp_listen") == 0 && e->n_args == 1) {
+            fputs("zero_tcp_listen((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tcp_local_port") == 0 && e->n_args == 1) {
+            fputs("zero_tcp_local_port((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tcp_accept") == 0 && e->n_args == 1) {
+            fputs("zero_tcp_accept((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tcp_connect") == 0 && e->n_args == 2) {
+            fputs("zero_tcp_connect(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tcp_send") == 0 && e->n_args == 2) {
+            fputs("zero_tcp_send((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("), ", out); emit_host_expr(ec, e->args[1], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "tcp_recv") == 0 && e->n_args == 2) {
+            fputs("zero_tcp_recv((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("), (int64_t)(", out); emit_host_expr(ec, e->args[1], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "tcp_close") == 0 && e->n_args == 1) {
+            fputs("zero_tcp_close((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "http_get") == 0 && e->n_args == 3) {
+            fputs("zero_http_get(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), ", out); emit_host_expr(ec, e->args[2], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "http_post") == 0 && e->n_args == 4) {
+            fputs("zero_http_post(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), ", out); emit_host_expr(ec, e->args[2], out); fputs(", ", out); emit_host_expr(ec, e->args[3], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "http_respond") == 0 && e->n_args == 4) {
+            fputs("zero_http_respond((int64_t)(", out); emit_host_expr(ec, e->args[0], out); fputs("), (int64_t)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), ", out); emit_host_expr(ec, e->args[2], out); fputs(", ", out); emit_host_expr(ec, e->args[3], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "json_has_key") == 0 && e->n_args == 2) {
+            fputs("zero_json_has_key(", out); emit_host_expr(ec, e->args[0], out); fputs(", ", out); emit_host_expr(ec, e->args[1], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "json_get_str") == 0 && e->n_args == 2) {
+            fputs("zero_json_get_str(", out); emit_host_expr(ec, e->args[0], out); fputs(", ", out); emit_host_expr(ec, e->args[1], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "json_get_i64") == 0 && e->n_args == 2) {
+            fputs("zero_json_get_i64(", out); emit_host_expr(ec, e->args[0], out); fputs(", ", out); emit_host_expr(ec, e->args[1], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "json_escape") == 0 && e->n_args == 1) {
+            fputs("zero_json_escape(", out); emit_host_expr(ec, e->args[0], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "env_get") == 0 && e->n_args == 1) {
+            fputs("zero_env_get(", out); emit_host_expr(ec, e->args[0], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "dir_create") == 0 && e->n_args == 1) {
+            fputs("zero_dir_create(", out); emit_host_expr(ec, e->args[0], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "exec_cmd") == 0 && e->n_args == 1) {
+            fputs("zero_exec_cmd(", out); emit_host_expr(ec, e->args[0], out); fputc(')', out); return;
+        }
+        if (strcmp(e->name, "z3_check_smt2") == 0 && e->n_args == 1) {
+            fputs("zero_z3_smt2_check(", out); emit_host_expr(ec, e->args[0], out); fputs(", 3000u)", out); return;
+        }
+        if (strcmp(e->name, "z3_last_model") == 0 && e->n_args == 0) {
+            fputs("zero_z3_last_model()", out); return;
+        }
+        if (strcmp(e->name, "dist_allreduce_avg") == 0 && e->n_args == 4) {
+            fputs("zero_dist_allreduce(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), (float)(", out); emit_host_expr(ec, e->args[2], out); fputs("), ZERO_COLL_ALLREDUCE_AVG, &(", out); emit_host_expr(ec, e->args[3], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "dist_allreduce_sum") == 0 && e->n_args == 3) {
+            fputs("zero_dist_allreduce(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), 1.0f, ZERO_COLL_ALLREDUCE_SUM, &(", out); emit_host_expr(ec, e->args[2], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "dist_broadcast") == 0 && e->n_args == 4) {
+            fputs("zero_dist_broadcast(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), (bool)(", out); emit_host_expr(ec, e->args[2], out); fputs("), &(", out); emit_host_expr(ec, e->args[3], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "dist_barrier") == 0 && e->n_args == 2) {
+            fputs("zero_dist_barrier(", out); emit_host_expr(ec, e->args[0], out); fputs(", (int64_t)(", out); emit_host_expr(ec, e->args[1], out); fputs("))", out); return;
+        }
+        if (strcmp(e->name, "dist_diloco_step") == 0 && e->n_args == 5) {
+            fputs("zero_dist_diloco_outer_step(&(", out); emit_host_expr(ec, e->args[0], out); fputs("), &(", out); emit_host_expr(ec, e->args[1], out);
+            fputs("), &(", out); emit_host_expr(ec, e->args[2], out); fputs("), (float)(", out); emit_host_expr(ec, e->args[3], out);
+            fputs("), (float)(", out); emit_host_expr(ec, e->args[4], out); fputs("))", out); return;
+        }
         if (strcmp(e->name, "str_len") == 0 && e->n_args == 1) {
             fputs("((int64_t)strlen(", out); emit_host_expr(ec, e->args[0], out); fputs("))", out); return;
         }
@@ -974,8 +1117,8 @@ static void emit_host_stmts(zc_emit_ctx_t *ec, zc_stmt_t *const *stmts, int n, F
 }
 
 bool zc_emit_standalone_c11(const zc_module_t *mod, FILE *out, int cpu_subgroup) {
-    fputs("/* Generated natively by Tbench Zero Stage-2 Compiler (zeroc, zero Python runtime) */\n", out);
-    fputs("#include \"zero_tensor.h\"\n", out);
+    fputs("/* Generated natively by Tbench Zero Stage-3 Compiler (zeroc, zero Python runtime) */\n", out);
+    fputs("#include \"zero_tensor.h\"\n#include \"zero_std.h\"\n#include \"zero_dist.h\"\n", out);
     fputs("#include <inttypes.h>\n#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n", out);
     emit_c11_kernel_helpers(out);
     fputs(
@@ -1054,6 +1197,16 @@ bool zc_emit_standalone_c11(const zc_module_t *mod, FILE *out, int cpu_subgroup)
         "static ZERO_NC_UNUSED inline zero_tensor_t zero_nc_make_tensor(zero_dtype_t dt, uint64_t n) {\n"
         "    zero_tensor_t t; uint64_t sh[1] = {n};\n"
         "    if (zero_tensor_alloc(&t, dt, 1, sh) != 0) { fprintf(stderr, \"OOM allocating tensor\\n\"); exit(1); }\n"
+        "    return t;\n"
+        "}\n"
+        "static ZERO_NC_UNUSED inline zero_tensor_t zero_nc_make_tensor_filled(zero_dtype_t dt, uint64_t n, float v) {\n"
+        "    zero_tensor_t t = zero_nc_make_tensor(dt, n);\n"
+        "    zero_tensor_fill_f32(&t, v);\n"
+        "    return t;\n"
+        "}\n"
+        "static ZERO_NC_UNUSED inline zero_tensor_t zero_nc_load_tensor(const char *path) {\n"
+        "    zero_tensor_t t; memset(&t, 0, sizeof(t));\n"
+        "    if (zero_tensor_load(&t, path) != 0) { fprintf(stderr, \"Failed loading tensor: %s\\n\", path ? path : \"\"); exit(1); }\n"
         "    return t;\n"
         "}\n"
         "static ZERO_NC_UNUSED inline float zero_nc_tensor_get(const zero_tensor_t *t, uint64_t i) {\n"

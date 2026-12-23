@@ -1,0 +1,79 @@
+# Tbench Zero v0.4 Native Standard Library End-to-End Verification
+# Tests ND-Tensor math & `.zt` persistence, native JSON parsing/escaping,
+# native Z3 SMT-LIB2 FFI (`z3_check_smt2`), and native TCP socket loopback
+# — compiled with zero Python runtime under Clang ASan/UBSan.
+
+fn main() -> i32:
+    # 1. Rich ND-Tensor math & `.zt` binary persistence
+    let a = tensor_ones(6)
+    let b = tensor_f32(6)
+    tensor_fill(b, 2.0)
+    let out = tensor_zeros(6)
+
+    assert(tensor_add(a, b, out) == 0)
+    assert(abs(tensor_sum(out) - 18.0) < 0.001)
+    assert(abs(tensor_dot(a, b) - 12.0) < 0.001)
+
+    let mat_a = tensor_ones(6)
+    let mat_b = tensor_f32(6)
+    tensor_fill(mat_b, 3.0)
+    let mat_c = tensor_zeros(4)
+    assert(tensor_matmul(mat_a, mat_b, mat_c, 2, 2, 3) == 0)
+    assert(abs(tensor_get(mat_c, 0) - 9.0) < 0.001)
+    assert(abs(tensor_max(mat_c) - 9.0) < 0.001)
+
+    assert(tensor_save(mat_c, "/tmp/zero_stdlib_mat.zt") == 0)
+    let loaded = tensor_load("/tmp/zero_stdlib_mat.zt")
+    assert(tensor_len(loaded) == 4)
+    assert(abs(tensor_get(loaded, 3) - 9.0) < 0.001)
+
+    # 2. Native JSON parser & escaper
+    let payload: str = "{\"model\":\"zero-v0.4\",\"layers\":32,\"verified\":true}"
+    assert(json_has_key(payload, "model"))
+    assert(str_eq(json_get_str(payload, "model"), "zero-v0.4"))
+    assert(json_get_i64(payload, "layers") == 32)
+    assert(str_eq(json_escape("a\"b"), "a\\\"b"))
+
+    # 3. Native Z3 SMT-LIB2 FFI directly from Zero!
+    let unsat_q: str = "(declare-const i Int)(declare-const N Int)(assert (and (> N 0) (>= i 0) (< i N)))(assert (or (< i 0) (>= i N)))"
+    let sat_q: str = "(declare-const i Int)(declare-const N Int)(assert (and (> N 0) (>= i 0) (<= i N)))(assert (or (< i 0) (>= i N)))"
+    assert(z3_check_smt2(unsat_q) == 0)
+    assert(z3_check_smt2(sat_q) == 1)
+
+    # 4. Native TCP socket loopback (bind ephemeral port -> connect -> accept -> send/recv)
+    let srv_fd: i64 = tcp_listen(0)
+    assert(srv_fd >= 0)
+    let port: i64 = tcp_local_port(srv_fd)
+    assert(port > 0)
+    let cli_fd: i64 = tcp_connect("127.0.0.1", port)
+    assert(cli_fd >= 0)
+    let peer_fd: i64 = tcp_accept(srv_fd)
+    assert(peer_fd >= 0)
+    assert(tcp_send(cli_fd, "PING_ZERO") == 9)
+    let got: str = tcp_recv(peer_fd, 64)
+    assert(str_eq(got, "PING_ZERO"))
+    tcp_close(peer_fd)
+    tcp_close(cli_fd)
+    tcp_close(srv_fd)
+
+    # 5. Native DiLoCo outer Nesterov step
+    let master = tensor_ones(4)
+    let delta = tensor_f32(4)
+    tensor_fill(delta, 0.5)
+    let mom = tensor_zeros(4)
+    assert(dist_diloco_step(master, delta, mom, 0.1, 0.9) == 0)
+    assert(tensor_get(master, 0) < 1.0)
+
+    print("ZERO NATIVE STDLIB OK | mat_c0=", tensor_get(loaded, 0), " port=", port, " z3_unsat=0 z3_sat=1")
+
+    tensor_free(a)
+    tensor_free(b)
+    tensor_free(out)
+    tensor_free(mat_a)
+    tensor_free(mat_b)
+    tensor_free(mat_c)
+    tensor_free(loaded)
+    tensor_free(master)
+    tensor_free(delta)
+    tensor_free(mom)
+    return 0

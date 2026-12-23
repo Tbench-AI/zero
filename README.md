@@ -166,11 +166,13 @@ Aliases accepted by `--target`: `all`, `cuda`, `hip`, `rocm`, `metal`, `apple`, 
 
 ---
 
-## Stage-2 Native Zero (`native/zeroc` — Zero Python Runtime + Zero-in-Zero Bootstrap)
+## Stage-3 Native Zero (`native/zeroc` + Fixed-Point Self-Hosting + Native Stdlib + Live Collectives)
 
 Zero is a **two-tier native language** in a single `.zero` file:
-- **Tier 1 — Zero Host Language (`fn`, `struct`, `let`/`var`, `for`/`while`/`if`/`break`/`continue`, native 16-byte aligned tensors, `StrBuf`, `IVec`, file/CLI I/O, `launch`):** Compiles directly to standalone native OS executables with zero Python interpreter, zero GIL, and zero GC pauses.
-- **Tier 2 — Verified `@kernel` Subset:** Formally proved via dynamic `libz3` across all 5 verification passes (`Z1001`–`Z1501`: global/shared bounds, 16-byte alignment, integer safety, barrier uniformity, shared-memory race freedom, and outward-rounded IEEE-754 `f32` intervals) and compiled natively via `zeroc build` to **NVIDIA CUDA** (`.sm90.cu`, `.sm100.cu`), **AMD ROCm HIP** (`.gfx942.hip`), **Apple Metal** (`.metal`), **Vulkan SPIR-V** (`.comp`), and **portable C11** (`.c`/`.h`).
+- **Tier 1 — Zero Host Language (`fn`, `struct`, `let`/`var`, `for`/`while`/`if`/`break`/`continue`, `launch`) + Rich Native Stdlib (`runtime/zero_tensor.c`, `runtime/zero_std.c`, `runtime/zero_dist.c`):** Compiles directly to standalone native OS executables with zero Python runtime, zero GIL, and zero GC pauses. Includes 16-byte aligned ND-tensor math & `.zt` serialization, cross-platform TCP networking, HTTP/1.1, JSON parsing, dynamic `libz3` FFI (`z3_check_smt2`), and a live multi-threaded C11 TCP Collective Runtime (weighted All-Reduce Avg/Sum, Broadcast, Barrier, DiLoCo Nesterov).
+- **Tier 2 — Verified `@kernel` Subset:** Formally proved via dynamic `libz3` across all 5 verification passes (`Z1001`–`Z1501`) and compiled natively to **NVIDIA CUDA** (`.sm90.cu`, `.sm100.cu`), **AMD ROCm HIP** (`.gfx942.hip`), **Apple Metal** (`.metal`), **Vulkan SPIR-V** (`.comp`), and **portable C11** (`.c`/`.h`).
+- **Stage-3 Fixed-Point Self-Hosting Compiler (`compiler/zero_stage3.zero`):** Written 100% in Zero itself — compiles **ITSELF** to byte-for-byte identical C11 (`Gen2 == Gen3`, verified via `diff -u` in CI), runs live `libz3` verification on GPU `@kernel`s (`check`), and emits all 5 hardware targets (`build`) verified by real `nvcc`, `hipcc`, `glslangValidator`, and Clang ASan/UBSan.
+- **Real GPU Benchmark Suite (`benchmarks/`):** Zero-mock `cudaEventRecord` ([cuda_bench.cu](benchmarks/cuda_bench.cu)), `hipEventRecord` ([hip_bench.hip](benchmarks/hip_bench.hip)), Metal `MTLCommandBuffer` ([metal_bench.mm](benchmarks/metal_bench.mm)), and one-command H100 Modal runner ([modal_gpu_bench.py](benchmarks/modal_gpu_bench.py)).
 
 Build and run the standalone native C11 compiler (`native/zeroc`, links `libz3` dynamically with zero Python):
 
@@ -191,13 +193,15 @@ cc -std=c11 -O2 -Wall -Wextra -Werror \
 ./native/zeroc build kernels/flash_attn.zero --target all --out native_dist
 ./native/zeroc build kernels/add_rms_bf16.zero --target all --out native_dist
 
-# 3. Compile & run standalone native Zero programs + Stage-2 Zero-in-Zero Compiler Bootstrap
+# 3. Run native stdlib showcase + Stage-3 Fixed-Point Self-Hosting Bootstrap (Gen2 == Gen3)
 ./native/zeroc run examples/native_ai_app.zero
-./native/zeroc run examples/selfhost_lexer.zero
-./native/zeroc compile examples/selfhost_compiler.zero -o native/selfhost_zc
-./native/selfhost_zc
-./native/selfhost_zc examples/bootstrap_target.zero /tmp/bootstrapped.c
-cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/bootstrapped.c -o /tmp/bootstrapped && /tmp/bootstrapped
+./native/zeroc run examples/native_stdlib_demo.zero
+./native/zeroc compile compiler/zero_stage3.zero -o /tmp/zc_s3_gen1
+/tmp/zc_s3_gen1 compile compiler/zero_stage3.zero /tmp/stage3_gen2.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iruntime /tmp/stage3_gen2.c runtime/zero_tensor.c runtime/zero_std.c runtime/zero_dist.c -o /tmp/zc_s3_gen2 -ldl -lpthread -lm
+/tmp/zc_s3_gen2 compile compiler/zero_stage3.zero /tmp/stage3_gen3.c
+diff -u /tmp/stage3_gen2.c /tmp/stage3_gen3.c
+/tmp/zc_s3_gen2 build kernels/swiglu.zero /tmp/stage3_gpu
 ```
 
 ---

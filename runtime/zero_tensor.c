@@ -1,9 +1,10 @@
 /* Tbench Zero Lightweight GIL-Free C11 Tensor Runtime Implementation (Apache-2.0) */
-#define _POSIX_C_SOURCE 200112L
+#define _POSIX_C_SOURCE 200809L
 
 #include "zero_tensor.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -202,4 +203,165 @@ float zero_tensor_max_abs_diff_f32(const zero_tensor_t *a, const zero_tensor_t *
         }
     }
     return worst;
+}
+
+float zero_tensor_read_elem_f32(const zero_tensor_t *t, uint64_t idx) {
+    if (!t || !t->data || idx >= t->numel) return 0.0f;
+    if (t->dtype == ZERO_DTYPE_F32) return ((const float *)t->data)[idx];
+    if (t->dtype == ZERO_DTYPE_BF16) return zero_rt_bf16_to_f32(((const uint16_t *)t->data)[idx]);
+    return zero_rt_fp16_to_f32(((const uint16_t *)t->data)[idx]);
+}
+
+void zero_tensor_write_elem_f32(zero_tensor_t *t, uint64_t idx, float value) {
+    if (!t || !t->data || idx >= t->numel) return;
+    if (t->dtype == ZERO_DTYPE_F32) ((float *)t->data)[idx] = value;
+    else if (t->dtype == ZERO_DTYPE_BF16) ((uint16_t *)t->data)[idx] = zero_rt_f32_to_bf16(value);
+    else ((uint16_t *)t->data)[idx] = zero_rt_f32_to_fp16(value);
+}
+
+int zero_tensor_copy(zero_tensor_t *dst, const zero_tensor_t *src) {
+    if (!dst || !src || !dst->data || !src->data || dst->numel != src->numel) return -1;
+    if (dst->dtype == src->dtype) {
+        memcpy(dst->data, src->data, (size_t)src->nbytes);
+        return 0;
+    }
+    for (uint64_t i = 0ULL; i < src->numel; ++i) {
+        zero_tensor_write_elem_f32(dst, i, zero_tensor_read_elem_f32(src, i));
+    }
+    return 0;
+}
+
+float zero_tensor_sum_f32(const zero_tensor_t *t) {
+    if (!t || !t->data || t->numel == 0ULL) return 0.0f;
+    double acc = 0.0;
+    for (uint64_t i = 0ULL; i < t->numel; ++i) {
+        acc += (double)zero_tensor_read_elem_f32(t, i);
+    }
+    return (float)acc;
+}
+
+float zero_tensor_max_f32(const zero_tensor_t *t) {
+    if (!t || !t->data || t->numel == 0ULL) return -INFINITY;
+    float best = zero_tensor_read_elem_f32(t, 0ULL);
+    for (uint64_t i = 1ULL; i < t->numel; ++i) {
+        float v = zero_tensor_read_elem_f32(t, i);
+        if (v > best) best = v;
+    }
+    return best;
+}
+
+float zero_tensor_dot_f32(const zero_tensor_t *a, const zero_tensor_t *b) {
+    if (!a || !b || !a->data || !b->data || a->numel != b->numel) return 0.0f;
+    double acc = 0.0;
+    for (uint64_t i = 0ULL; i < a->numel; ++i) {
+        acc += (double)zero_tensor_read_elem_f32(a, i) * (double)zero_tensor_read_elem_f32(b, i);
+    }
+    return (float)acc;
+}
+
+float zero_tensor_l2_norm_f32(const zero_tensor_t *t) {
+    if (!t || !t->data) return 0.0f;
+    double acc = 0.0;
+    for (uint64_t i = 0ULL; i < t->numel; ++i) {
+        double v = (double)zero_tensor_read_elem_f32(t, i);
+        acc += v * v;
+    }
+    return (float)sqrt(acc);
+}
+
+int zero_tensor_add_f32(const zero_tensor_t *a, const zero_tensor_t *b, zero_tensor_t *out) {
+    if (!a || !b || !out || !a->data || !b->data || !out->data) return -1;
+    if (a->numel != b->numel || a->numel != out->numel) return -2;
+    for (uint64_t i = 0ULL; i < a->numel; ++i) {
+        float v = zero_tensor_read_elem_f32(a, i) + zero_tensor_read_elem_f32(b, i);
+        zero_tensor_write_elem_f32(out, i, v);
+    }
+    return 0;
+}
+
+int zero_tensor_mul_f32(const zero_tensor_t *a, const zero_tensor_t *b, zero_tensor_t *out) {
+    if (!a || !b || !out || !a->data || !b->data || !out->data) return -1;
+    if (a->numel != b->numel || a->numel != out->numel) return -2;
+    for (uint64_t i = 0ULL; i < a->numel; ++i) {
+        float v = zero_tensor_read_elem_f32(a, i) * zero_tensor_read_elem_f32(b, i);
+        zero_tensor_write_elem_f32(out, i, v);
+    }
+    return 0;
+}
+
+int zero_tensor_scale_f32(const zero_tensor_t *a, float alpha, zero_tensor_t *out) {
+    if (!a || !out || !a->data || !out->data || a->numel != out->numel) return -1;
+    for (uint64_t i = 0ULL; i < a->numel; ++i) {
+        zero_tensor_write_elem_f32(out, i, zero_tensor_read_elem_f32(a, i) * alpha);
+    }
+    return 0;
+}
+
+int zero_tensor_matmul_f32(
+    const zero_tensor_t *a,
+    const zero_tensor_t *b,
+    zero_tensor_t *out,
+    uint64_t m,
+    uint64_t n,
+    uint64_t k
+) {
+    if (!a || !b || !out || !a->data || !b->data || !out->data) return -1;
+    if (a->numel < m * k || b->numel < k * n || out->numel < m * n) return -2;
+    for (uint64_t i = 0ULL; i < m; ++i) {
+        for (uint64_t j = 0ULL; j < n; ++j) {
+            double acc = 0.0;
+            for (uint64_t p = 0ULL; p < k; ++p) {
+                acc += (double)zero_tensor_read_elem_f32(a, i * k + p) *
+                       (double)zero_tensor_read_elem_f32(b, p * n + j);
+            }
+            zero_tensor_write_elem_f32(out, i * n + j, (float)acc);
+        }
+    }
+    return 0;
+}
+
+/* Portable binary `.zt` tensor file format:
+ *   [4B magic "ZT01"][4B dtype][4B ndim][4*8B shape][nbytes payload]
+ */
+int zero_tensor_save(const zero_tensor_t *t, const char *path) {
+    if (!t || !t->data || !path) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -2;
+    const char magic[4] = {'Z', 'T', '0', '1'};
+    uint32_t dt = (uint32_t)t->dtype;
+    uint32_t nd = t->ndim;
+    bool ok = (fwrite(magic, 1, 4, f) == 4) &&
+              (fwrite(&dt, sizeof(dt), 1, f) == 1) &&
+              (fwrite(&nd, sizeof(nd), 1, f) == 1) &&
+              (fwrite(t->shape, sizeof(uint64_t), 4, f) == 4) &&
+              (fwrite(t->data, 1, (size_t)t->nbytes, f) == (size_t)t->nbytes);
+    fclose(f);
+    return ok ? 0 : -3;
+}
+
+int zero_tensor_load(zero_tensor_t *out, const char *path) {
+    if (!out || !path) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -2;
+    char magic[4] = {0, 0, 0, 0};
+    uint32_t dt = 0u, nd = 0u;
+    uint64_t sh[4] = {0, 0, 0, 0};
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "ZT01", 4) != 0 ||
+        fread(&dt, sizeof(dt), 1, f) != 1 ||
+        fread(&nd, sizeof(nd), 1, f) != 1 ||
+        fread(sh, sizeof(uint64_t), 4, f) != 4) {
+        fclose(f);
+        return -3;
+    }
+    if (zero_tensor_alloc(out, (zero_dtype_t)dt, nd, sh) != 0) {
+        fclose(f);
+        return -4;
+    }
+    if (fread(out->data, 1, (size_t)out->nbytes, f) != (size_t)out->nbytes) {
+        zero_tensor_free(out);
+        fclose(f);
+        return -5;
+    }
+    fclose(f);
+    return 0;
 }

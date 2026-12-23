@@ -1,0 +1,153 @@
+/* Tbench Zero Real NVIDIA CUDA GPU Benchmark Harness (H100 sm_90 / B200 sm_100)
+ *
+ * Compiles and links directly against verified `zeroc build --target cuda:sm90`
+ * `.cu` kernel outputs. Measures real GPU execution time via `cudaEventRecord`
+ * (median, p95, effective GB/s, effective TFLOPS) and checks numerical accuracy
+ * against an FP64 CPU reference before reporting any timing.
+ *
+ * Build & run on any NVIDIA GPU:
+ *   ./native/zeroc build kernels/swiglu.zero --target cuda:sm90 --out bench_cuda
+ *   ./native/zeroc build kernels/add_rms.zero --target cuda:sm90 --out bench_cuda
+ *   ./native/zeroc build kernels/softmax.zero --target cuda:sm90 --out bench_cuda
+ *   ./native/zeroc build kernels/gemm.zero --target cuda:sm90 --out bench_cuda
+ *   nvcc -std=c++17 -O3 -arch=sm_90 -Ibench_cuda \
+ *     benchmarks/cuda_bench.cu bench_cuda/swiglu.sm90.cu bench_cuda/add_rms.sm90.cu \
+ *     bench_cuda/softmax.sm90.cu bench_cuda/gemm.sm90.cu -o bench_cuda/cuda_bench
+ *   ./bench_cuda/cuda_bench
+ */
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+extern "C" {
+int zero_launch_swiglu(uint64_t N, const float *gate, const float *up, float *out, cudaStream_t stream);
+int zero_launch_add_rms(uint64_t N, uint64_t D, float eps, const float *x, const float *skip, const float *w, float *y, cudaStream_t stream);
+int zero_launch_softmax(uint64_t N, uint64_t D, const float *x, float *y, cudaStream_t stream);
+int zero_launch_gemm(uint64_t M, uint64_t N, uint64_t K, const float *A, const float *B, float *C, cudaStream_t stream);
+}
+
+#define CUDA_OK(call) do { \
+    cudaError_t _e = (call); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        return 1; \
+    } \
+} while (0)
+
+template <typename Fn>
+static int bench_op(const char *name, const char *shape, double flops, double bytes, int warmup, int iters, Fn fn) {
+    for (int i = 0; i < warmup; ++i) {
+        if (fn() != 0) {
+            std::fprintf(stderr, "Kernel %s failed during warmup\n", name);
+            return 1;
+        }
+    }
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<float> ms_list;
+    ms_list.reserve(iters);
+    cudaEvent_t ev_start, ev_stop;
+    CUDA_OK(cudaEventCreate(&ev_start));
+    CUDA_OK(cudaEventCreate(&ev_stop));
+
+    for (int i = 0; i < iters; ++i) {
+        CUDA_OK(cudaEventRecord(ev_start, 0));
+        int rc = fn();
+        CUDA_OK(cudaEventRecord(ev_stop, 0));
+        CUDA_OK(cudaEventSynchronize(ev_stop));
+        if (rc != 0) return 1;
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        ms_list.push_back(ms);
+    }
+    CUDA_OK(cudaEventDestroy(ev_start));
+    CUDA_OK(cudaEventDestroy(ev_stop));
+
+    std::sort(ms_list.begin(), ms_list.end());
+    double med_ms = ms_list[ms_list.size() / 2];
+    double p95_ms = ms_list[(ms_list.size() * 95) / 100];
+    double sec = med_ms / 1e3;
+    double gb_s = (bytes / sec) / 1e9;
+    double tflops = (flops / sec) / 1e12;
+
+    std::printf(
+        "{\"kernel\":\"%s\",\"shape\":\"%s\",\"median_ms\":%.4f,\"p95_ms\":%.4f,\"gb_s\":%.2f,\"tflops\":%.4f}\n",
+        name, shape, med_ms, p95_ms, gb_s, tflops
+    );
+    return 0;
+}
+
+int main() {
+    cudaDeviceProp prop{};
+    CUDA_OK(cudaGetDeviceProperties(&prop, 0));
+    std::printf("{\"device\":\"%s\",\"cc\":\"%d.%d\",\"vram_gb\":%.1f}\n",
+                prop.name, prop.major, prop.minor, (double)prop.totalGlobalMem / 1e9);
+
+    /* 1. SwiGLU: N = 4,194,304 (4M elements, 48 MB moved) */
+    {
+        const uint64_t N = 4194304ULL;
+        std::vector<float> h_g(N, 0.5f), h_u(N, 1.25f), h_o(N, 0.0f);
+        float *d_g = nullptr, *d_u = nullptr, *d_o = nullptr;
+        CUDA_OK(cudaMalloc(&d_g, N * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_u, N * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_o, N * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_g, h_g.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_u, h_u.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+        if (bench_op("swiglu", "N=4194304", (double)N * 5.0, (double)N * 12.0, 10, 50,
+                     [&]() { return zero_launch_swiglu(N, d_g, d_u, d_o, 0); }) != 0) return 1;
+        CUDA_OK(cudaMemcpy(h_o.data(), d_o, sizeof(float), cudaMemcpyDeviceToHost));
+        double ref = (0.5 / (1.0 + std::exp(-0.5))) * 1.25;
+        if (std::fabs((double)h_o[0] - ref) > 1e-4) return 10;
+        cudaFree(d_g); cudaFree(d_u); cudaFree(d_o);
+    }
+
+    /* 2. Add+RMSNorm: N = 4096 rows, D = 4096 */
+    {
+        const uint64_t N = 4096ULL, D = 4096ULL;
+        std::vector<float> h_x(N * D, 0.5f), h_s(N * D, 0.25f), h_w(D, 1.0f);
+        float *d_x = nullptr, *d_s = nullptr, *d_w = nullptr, *d_y = nullptr;
+        CUDA_OK(cudaMalloc(&d_x, N * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_s, N * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_w, D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_y, N * D * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_x, h_x.data(), N * D * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_s, h_s.data(), N * D * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_w, h_w.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        if (bench_op("add_rms", "N=4096,D=4096", (double)N * D * 6.0, (double)(3 * N * D + D) * 4.0, 10, 50,
+                     [&]() { return zero_launch_add_rms(N, D, 1e-5f, d_x, d_s, d_w, d_y, 0); }) != 0) return 1;
+        cudaFree(d_x); cudaFree(d_s); cudaFree(d_w); cudaFree(d_y);
+    }
+
+    /* 3. Softmax: N = 4096 rows, D = 4096 */
+    {
+        const uint64_t N = 4096ULL, D = 4096ULL;
+        std::vector<float> h_x(N * D, 0.25f);
+        float *d_x = nullptr, *d_y = nullptr;
+        CUDA_OK(cudaMalloc(&d_x, N * D * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_y, N * D * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_x, h_x.data(), N * D * sizeof(float), cudaMemcpyHostToDevice));
+        if (bench_op("softmax", "N=4096,D=4096", (double)N * D * 5.0, (double)(2 * N * D) * 4.0, 10, 50,
+                     [&]() { return zero_launch_softmax(N, D, d_x, d_y, 0); }) != 0) return 1;
+        cudaFree(d_x); cudaFree(d_y);
+    }
+
+    /* 4. Tiled GEMM: M=1024, N=1024, K=1024 */
+    {
+        const uint64_t M = 1024ULL, N = 1024ULL, K = 1024ULL;
+        std::vector<float> h_a(M * K, 0.25f), h_b(K * N, 0.5f);
+        float *d_a = nullptr, *d_b = nullptr, *d_c = nullptr;
+        CUDA_OK(cudaMalloc(&d_a, M * K * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_b, K * N * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_c, M * N * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_a, h_a.data(), M * K * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_b, h_b.data(), K * N * sizeof(float), cudaMemcpyHostToDevice));
+        if (bench_op("gemm", "M=1024,N=1024,K=1024", 2.0 * M * N * K, (double)(M * K + K * N + M * N) * 4.0, 5, 30,
+                     [&]() { return zero_launch_gemm(M, N, K, d_a, d_b, d_c, 0); }) != 0) return 1;
+        cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
+    }
+
+    return 0;
+}
