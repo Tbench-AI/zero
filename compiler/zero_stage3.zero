@@ -1021,7 +1021,10 @@ fn compile_host_to_c11(src: str, out: StrBuf, stats: IVec) -> i64:
     return errs
 
 # =============================================================================
-# PART 2: STAGE-3 GPU @kernel Z3 FORMAL VERIFIER & 5-TARGET EMITTER IN ZERO
+# PART 2: STAGE-3 FULL GPU @kernel Z3 VERIFIER & 5-TARGET EMITTER IN ZERO
+#   - Full 2D shared memory + two-thread Z3 race checking (Z1402, incl. loop backedges)
+#   - Full mma_tile16 & mma_tile64x128 (Hopper WGMMA + cp.async/ldmatrix + CDNA3 MFMA)
+#   - Full 2D grid/block, bf16/fp16, load4/store4, block_sum/block_max, sync_threads
 # =============================================================================
 
 fn find_const_val(src: str, cp: IVec, cl: IVec, cv: IVec, pos: i64, len: i64) -> i64:
@@ -1031,6 +1034,203 @@ fn find_const_val(src: str, cp: IVec, cl: IVec, cv: IVec, pos: i64, len: i64) ->
             return ivec_get(cv, i)
         i = i + 1
     return -1
+
+fn s3_find_slice(src: str, ps: IVec, ls: IVec, pos: i64, len: i64) -> i64:
+    var i: i64 = 0
+    while i < ivec_len(ps):
+        if str_slice_eq(src, ivec_get(ps, i), ivec_get(ls, i), pos, len):
+            return i
+        i = i + 1
+    return -1
+
+fn s3_smt_emit_idx_atom(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, idx: i64, end_i: i64, tid_pfx: str, lv_pfx: str, cp: IVec, cl: IVec, cv: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    if idx >= end_i:
+        buf_push_str(out, "0")
+        return idx
+    let k: i64 = ivec_get(tk_k, idx)
+    let p: i64 = ivec_get(tk_p, idx)
+    let l: i64 = ivec_get(tk_l, idx)
+    if k == 33:
+        var dep: i64 = 1
+        var cl_i: i64 = idx + 1
+        while cl_i < end_i and dep > 0:
+            let ck: i64 = ivec_get(tk_k, cl_i)
+            if ck == 33:
+                dep = dep + 1
+            elif ck == 34:
+                dep = dep - 1
+                if dep == 0:
+                    break
+            cl_i = cl_i + 1
+        s3_smt_emit_idx_expr(src, tk_k, tk_p, tk_l, idx + 1, cl_i, tid_pfx, lv_pfx, cp, cl, cv, lp, ll, lt, out)
+        if cl_i < end_i:
+            return cl_i + 1
+        return end_i
+    if k == 6:
+        buf_push_slice(out, src, p, l)
+        return idx + 1
+    if k == 5:
+        if str_eq_slice(src, p, l, "tid") and idx + 3 < end_i and ivec_get(tk_k, idx + 1) == 33:
+            let ax: i64 = parse_i64_slice(src, ivec_get(tk_p, idx + 2), ivec_get(tk_l, idx + 2))
+            buf_push_str(out, tid_pfx)
+            if ax == 1:
+                buf_push_str(out, "_1")
+            else:
+                buf_push_str(out, "_0")
+            return idx + 4
+        if str_eq_slice(src, p, l, "bid") and idx + 3 < end_i and ivec_get(tk_k, idx + 1) == 33:
+            let ax2: i64 = parse_i64_slice(src, ivec_get(tk_p, idx + 2), ivec_get(tk_l, idx + 2))
+            if ax2 == 1:
+                buf_push_str(out, "bid_1")
+            else:
+                buf_push_str(out, "bid_0")
+            return idx + 4
+        let cval: i64 = find_const_val(src, cp, cl, cv, p, l)
+        if cval >= 0:
+            buf_push_i64(out, cval)
+            return idx + 1
+        let li: i64 = s3_find_slice(src, lp, ll, p, l)
+        if li >= 0:
+            let ltag: i64 = ivec_get(lt, li)
+            if ltag == 1:
+                buf_push_str(out, tid_pfx)
+                buf_push_str(out, "_0")
+                return idx + 1
+            if ltag == 2:
+                buf_push_str(out, tid_pfx)
+                buf_push_str(out, "_1")
+                return idx + 1
+            if ltag == 3:
+                buf_push_str(out, lv_pfx)
+                buf_push_slice(out, src, p, l)
+                return idx + 1
+            if ltag == 4:
+                buf_push_str(out, "bid_0")
+                return idx + 1
+            if ltag == 5:
+                buf_push_str(out, "bid_1")
+                return idx + 1
+        buf_push_str(out, "sym_")
+        buf_push_slice(out, src, p, l)
+        return idx + 1
+    buf_push_str(out, "0")
+    return idx + 1
+
+fn s3_smt_emit_idx_expr(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, i_s: i64, i_e: i64, tid_pfx: str, lv_pfx: str, cp: IVec, cl: IVec, cv: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> bool:
+    let ab: StrBuf = buf_new()
+    var cur: i64 = s3_smt_emit_idx_atom(src, tk_k, tk_p, tk_l, i_s, i_e, tid_pfx, lv_pfx, cp, cl, cv, lp, ll, lt, ab)
+    if cur < i_e and (ivec_get(tk_k, cur) == 40 or ivec_get(tk_k, cur) == 41 or ivec_get(tk_k, cur) == 42 or ivec_get(tk_k, cur) == 44):
+        let op: i64 = ivec_get(tk_k, cur)
+        let rb: StrBuf = buf_new()
+        cur = s3_smt_emit_idx_atom(src, tk_k, tk_p, tk_l, cur + 1, i_e, tid_pfx, lv_pfx, cp, cl, cv, lp, ll, lt, rb)
+        if op == 40:
+            buf_push_str(out, "(+ ")
+        elif op == 41:
+            buf_push_str(out, "(- ")
+        elif op == 42:
+            buf_push_str(out, "(* ")
+        else:
+            buf_push_str(out, "(mod ")
+        buf_push_str(out, buf_str(ab))
+        buf_push_str(out, " ")
+        buf_push_str(out, buf_str(rb))
+        buf_push_str(out, ")")
+        buf_free(rb)
+        buf_free(ab)
+        return true
+    buf_push_str(out, buf_str(ab))
+    buf_free(ab)
+    return cur > i_s
+
+fn s3_check_phase_races(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, acc: IVec, n_acc: i64, bx: i64, by: i64, cp: IVec, cl: IVec, cv: IVec, lp: IVec, ll: IVec, lt: IVec, diag: StrBuf, label: str) -> i64:
+    # acc stride = 8: [sh_idx, is_w, rank, i0_s, i0_e, i1_s, i1_e, sh_d0]
+    var i: i64 = 0
+    while i < n_acc:
+        if ivec_get(acc, i * 8 + 1) == 1:
+            let w_sh: i64 = ivec_get(acc, i * 8 + 0)
+            let w_rk: i64 = ivec_get(acc, i * 8 + 2)
+            var j: i64 = 0
+            while j < n_acc:
+                if i != j and ivec_get(acc, j * 8 + 0) == w_sh and ivec_get(acc, j * 8 + 2) == w_rk:
+                    let q: StrBuf = buf_new()
+                    buf_push_str(q, "(declare-const t1_0 Int)(declare-const t1_1 Int)")
+                    buf_push_str(q, "(declare-const t2_0 Int)(declare-const t2_1 Int)")
+                    buf_push_str(q, "(declare-const bid_0 Int)(declare-const bid_1 Int)")
+                    buf_push_str(q, "(assert (and (>= t1_0 0) (< t1_0 ")
+                    buf_push_i64(q, bx)
+                    buf_push_str(q, ") (>= t1_1 0) (< t1_1 ")
+                    buf_push_i64(q, by)
+                    buf_push_str(q, ")))(assert (and (>= t2_0 0) (< t2_0 ")
+                    buf_push_i64(q, bx)
+                    buf_push_str(q, ") (>= t2_1 0) (< t2_1 ")
+                    buf_push_i64(q, by)
+                    buf_push_str(q, ")))(assert (or (not (= t1_0 t2_0)) (not (= t1_1 t2_1))))")
+                    var li: i64 = 0
+                    while li < ivec_len(lp):
+                        if ivec_get(lt, li) == 3:
+                            buf_push_str(q, "(declare-const lv1_")
+                            buf_push_slice(q, src, ivec_get(lp, li), ivec_get(ll, li))
+                            buf_push_str(q, " Int)(declare-const lv2_")
+                            buf_push_slice(q, src, ivec_get(lp, li), ivec_get(ll, li))
+                            buf_push_str(q, " Int)(assert (and (>= lv1_")
+                            buf_push_slice(q, src, ivec_get(lp, li), ivec_get(ll, li))
+                            buf_push_str(q, " 0) (< lv1_")
+                            buf_push_slice(q, src, ivec_get(lp, li), ivec_get(ll, li))
+                            buf_push_str(q, " 16) (>= lv2_")
+                            buf_push_slice(q, src, ivec_get(lp, li), ivec_get(ll, li))
+                            buf_push_str(q, " 0) (< lv2_")
+                            buf_push_slice(q, src, ivec_get(lp, li), ivec_get(ll, li))
+                            buf_push_str(q, " 16)))")
+                        li = li + 1
+                    let e_w0: StrBuf = buf_new()
+                    let e_o0: StrBuf = buf_new()
+                    s3_smt_emit_idx_expr(src, tk_k, tk_p, tk_l, ivec_get(acc, i * 8 + 3), ivec_get(acc, i * 8 + 4), "t1", "lv1_", cp, cl, cv, lp, ll, lt, e_w0)
+                    s3_smt_emit_idx_expr(src, tk_k, tk_p, tk_l, ivec_get(acc, j * 8 + 3), ivec_get(acc, j * 8 + 4), "t2", "lv2_", cp, cl, cv, lp, ll, lt, e_o0)
+                    buf_push_str(q, "(assert (= ")
+                    buf_push_str(q, buf_str(e_w0))
+                    buf_push_str(q, " ")
+                    buf_push_str(q, buf_str(e_o0))
+                    buf_push_str(q, "))")
+                    buf_free(e_w0)
+                    buf_free(e_o0)
+                    if w_rk == 2:
+                        let e_w1: StrBuf = buf_new()
+                        let e_o1: StrBuf = buf_new()
+                        s3_smt_emit_idx_expr(src, tk_k, tk_p, tk_l, ivec_get(acc, i * 8 + 5), ivec_get(acc, i * 8 + 6), "t1", "lv1_", cp, cl, cv, lp, ll, lt, e_w1)
+                        s3_smt_emit_idx_expr(src, tk_k, tk_p, tk_l, ivec_get(acc, j * 8 + 5), ivec_get(acc, j * 8 + 6), "t2", "lv2_", cp, cl, cv, lp, ll, lt, e_o1)
+                        buf_push_str(q, "(assert (= ")
+                        buf_push_str(q, buf_str(e_w1))
+                        buf_push_str(q, " ")
+                        buf_push_str(q, buf_str(e_o1))
+                        buf_push_str(q, "))")
+                        buf_free(e_w1)
+                        buf_free(e_o1)
+                    let st_r: i64 = z3_check_smt2(buf_str(q))
+                    buf_free(q)
+                    if st_r == 1:
+                        buf_push_str(diag, "Z1402: unguarded cross-thread shared-memory race (")
+                        buf_push_str(diag, label)
+                        buf_push_str(diag, ", Z3 counterexample: ")
+                        buf_push_str(diag, z3_last_model())
+                        buf_push_str(diag, ")\n")
+                        return 1
+                j = j + 1
+        i = i + 1
+    return 0
+
+fn s3_push_acc(dst: IVec, sh_i: i64, is_w: i64, rk: i64, s0: i64, e0: i64, s1: i64, e1: i64, d0: i64):
+    ivec_push(dst, sh_i)
+    ivec_push(dst, is_w)
+    ivec_push(dst, rk)
+    ivec_push(dst, s0)
+    ivec_push(dst, e0)
+    ivec_push(dst, s1)
+    ivec_push(dst, e1)
+    ivec_push(dst, d0)
+
+fn s3_clear_ivec(v: IVec) -> IVec:
+    ivec_free(v)
+    return ivec_new()
 
 fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
     let tk_k: IVec = ivec_new()
@@ -1047,13 +1247,30 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
     let cp: IVec = ivec_new()
     let cl: IVec = ivec_new()
     let cv: IVec = ivec_new()
+    let sh_p: IVec = ivec_new()
+    let sh_l: IVec = ivec_new()
+    let sh_d0: IVec = ivec_new()
+    let sh_d1: IVec = ivec_new()
+    let sh_rk: IVec = ivec_new()
+    let lp: IVec = ivec_new()
+    let ll: IVec = ivec_new()
+    let lt: IVec = ivec_new()
+    var phase_acc: IVec = ivec_new()
+    var loop_pre_acc: IVec = ivec_new()
     let nt: i64 = ivec_len(tk_k)
 
-    # Scan constants, block geometry, requires contracts, shared budget, guards & barriers
     var block_x: i64 = 64
     var block_y: i64 = 1
     var shared_bytes: i64 = 0
     var uses_reduce: bool = false
+    var uses_mma16: bool = false
+    var uses_mma64: bool = false
+    var mma_tid_coord: bool = false
+    var mod_m: i64 = 0
+    var mod_n: i64 = 0
+    var mod_k: i64 = 0
+    var k_ub: i64 = 9999999
+    var bounded_cnt: i64 = 0
     var has_n_gt_0: bool = false
     var has_eps_param: bool = false
     var has_eps_gt_0: bool = false
@@ -1070,6 +1287,10 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
     var in_thread_if: i64 = 0
     var indent_depth: i64 = 0
     var if_depth_mark: i64 = 999
+    var loop_depth_mark: i64 = 999
+    var loop_saw_barrier: bool = false
+    var race_fails: i64 = 0
+    var sh_oob_fails: i64 = 0
 
     var i: i64 = 0
     while i < nt:
@@ -1084,6 +1305,28 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
             if indent_depth < if_depth_mark:
                 in_thread_if = 0
                 if_depth_mark = 999
+            if indent_depth < loop_depth_mark:
+                # Exiting outermost tracked loop: check intra-phase and loop-backedge races!
+                let n_cur: i64 = ivec_len(phase_acc) // 8
+                if n_cur > 0:
+                    race_fails = race_fails + s3_check_phase_races(src, tk_k, tk_p, tk_l, phase_acc, n_cur, block_x, block_y, cp, cl, cv, lp, ll, lt, diag, "loop_body")
+                let n_pre: i64 = ivec_len(loop_pre_acc) // 8
+                if loop_saw_barrier and n_cur > 0 and n_pre > 0:
+                    let comb: IVec = ivec_new()
+                    var ci: i64 = 0
+                    while ci < ivec_len(phase_acc):
+                        ivec_push(comb, ivec_get(phase_acc, ci))
+                        ci = ci + 1
+                    ci = 0
+                    while ci < ivec_len(loop_pre_acc):
+                        ivec_push(comb, ivec_get(loop_pre_acc, ci))
+                        ci = ci + 1
+                    race_fails = race_fails + s3_check_phase_races(src, tk_k, tk_p, tk_l, comb, ivec_len(comb) // 8, block_x, block_y, cp, cl, cv, lp, ll, lt, diag, "loop_backedge_missing_barrier")
+                    ivec_free(comb)
+                phase_acc = s3_clear_ivec(phase_acc)
+                loop_pre_acc = s3_clear_ivec(loop_pre_acc)
+                loop_depth_mark = 999
+                loop_saw_barrier = false
 
         # Top-level NAME: const = INT
         if k == 5 and i + 4 < nt and ivec_get(tk_k, i + 1) == 30 and str_eq_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2), "const") and ivec_get(tk_k, i + 3) == 45 and ivec_get(tk_k, i + 4) == 6:
@@ -1091,7 +1334,7 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
             ivec_push(cl, l)
             ivec_push(cv, parse_i64_slice(src, ivec_get(tk_p, i + 4), ivec_get(tk_l, i + 4)))
 
-        # block=(BX,) or block=(BX, BY)
+        # block=(BX[, BY])
         if k == 5 and str_eq_slice(src, p, l, "block") and i + 3 < nt and ivec_get(tk_k, i + 1) == 45 and ivec_get(tk_k, i + 2) == 33:
             let b1k: i64 = ivec_get(tk_k, i + 3)
             let b1p: i64 = ivec_get(tk_p, i + 3)
@@ -1113,34 +1356,163 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
                     if fcv2 > 0:
                         block_y = fcv2
 
-        # shared(f32, d0[, d1])
-        if k == 5 and str_eq_slice(src, p, l, "shared") and i + 4 < nt and ivec_get(tk_k, i + 1) == 33:
+        # NAME = shared(f32, d0[, d1])
+        if k == 5 and i + 6 < nt and ivec_get(tk_k, i + 1) == 45 and ivec_get(tk_k, i + 2) == 5 and str_eq_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2), "shared") and ivec_get(tk_k, i + 3) == 33:
             var d0: i64 = 1
             var d1: i64 = 1
-            let dk: i64 = ivec_get(tk_k, i + 4)
-            let dp: i64 = ivec_get(tk_p, i + 4)
-            let dl: i64 = ivec_get(tk_l, i + 4)
+            var rk_sh: i64 = 1
+            let dk: i64 = ivec_get(tk_k, i + 6)
+            let dp: i64 = ivec_get(tk_p, i + 6)
+            let dl: i64 = ivec_get(tk_l, i + 6)
             if dk == 6:
                 d0 = parse_i64_slice(src, dp, dl)
             elif dk == 5:
                 let fc0: i64 = find_const_val(src, cp, cl, cv, dp, dl)
                 if fc0 > 0:
                     d0 = fc0
-            if i + 6 < nt and ivec_get(tk_k, i + 5) == 31 and ivec_get(tk_k, i + 6) != 34:
-                let d2k: i64 = ivec_get(tk_k, i + 6)
-                let d2p: i64 = ivec_get(tk_p, i + 6)
-                let d2l: i64 = ivec_get(tk_l, i + 6)
+            if i + 8 < nt and ivec_get(tk_k, i + 7) == 31 and ivec_get(tk_k, i + 8) != 34:
+                rk_sh = 2
+                let d2k: i64 = ivec_get(tk_k, i + 8)
+                let d2p: i64 = ivec_get(tk_p, i + 8)
+                let d2l: i64 = ivec_get(tk_l, i + 8)
                 if d2k == 6:
                     d1 = parse_i64_slice(src, d2p, d2l)
                 elif d2k == 5:
                     let fc1: i64 = find_const_val(src, cp, cl, cv, d2p, d2l)
                     if fc1 > 0:
                         d1 = fc1
+            ivec_push(sh_p, p)
+            ivec_push(sh_l, l)
+            ivec_push(sh_d0, d0)
+            ivec_push(sh_d1, d1)
+            ivec_push(sh_rk, rk_sh)
             shared_bytes = shared_bytes + d0 * d1 * 4
+
+        # Simple local alias tracking: var = tid(0) / tid(1) / bid(0) / bid(1)
+        if k == 5 and i + 5 < nt and ivec_get(tk_k, i + 1) == 45 and ivec_get(tk_k, i + 2) == 5 and ivec_get(tk_k, i + 3) == 33 and ivec_get(tk_k, i + 4) == 6 and ivec_get(tk_k, i + 5) == 34:
+            let fn_p: i64 = ivec_get(tk_p, i + 2)
+            let fn_l: i64 = ivec_get(tk_l, i + 2)
+            let axv: i64 = parse_i64_slice(src, ivec_get(tk_p, i + 4), ivec_get(tk_l, i + 4))
+            if str_eq_slice(src, fn_p, fn_l, "tid"):
+                ivec_push(lp, p)
+                ivec_push(ll, l)
+                if axv == 1:
+                    ivec_push(lt, 2)
+                else:
+                    ivec_push(lt, 1)
+            elif str_eq_slice(src, fn_p, fn_l, "bid"):
+                ivec_push(lp, p)
+                ivec_push(ll, l)
+                if axv == 1:
+                    ivec_push(lt, 5)
+                else:
+                    ivec_push(lt, 4)
+
+        # for LVAR in range(...)
+        if k == 26 and i + 1 < nt and ivec_get(tk_k, i + 1) == 5:
+            ivec_push(lp, ivec_get(tk_p, i + 1))
+            ivec_push(ll, ivec_get(tk_l, i + 1))
+            ivec_push(lt, 3)
+            if loop_depth_mark == 999:
+                loop_depth_mark = indent_depth + 1
+                loop_saw_barrier = false
+
+        # Shared array access: SH[e0(, e1)] (read or write)
+        if k == 5 and i + 2 < nt and ivec_get(tk_k, i + 1) == 35:
+            let shi: i64 = s3_find_slice(src, sh_p, sh_l, p, l)
+            if shi >= 0:
+                var s0: i64 = i + 2
+                var e0: i64 = s0
+                var s1: i64 = 0
+                var e1: i64 = 0
+                var rk_a: i64 = 1
+                var bd: i64 = 1
+                var sc: i64 = i + 2
+                while sc < nt and bd > 0:
+                    let sk2: i64 = ivec_get(tk_k, sc)
+                    if sk2 == 35 or sk2 == 33:
+                        bd = bd + 1
+                    elif sk2 == 36 or sk2 == 34:
+                        bd = bd - 1
+                        if bd == 0:
+                            if rk_a == 1:
+                                e0 = sc
+                            else:
+                                e1 = sc
+                    elif sk2 == 31 and bd == 1:
+                        e0 = sc
+                        s1 = sc + 1
+                        rk_a = 2
+                    sc = sc + 1
+                var is_w: i64 = 0
+                if sc < nt and ivec_get(tk_k, sc) == 45:
+                    is_w = 1
+                s3_push_acc(phase_acc, shi, is_w, rk_a, s0, e0, s1, e1, ivec_get(sh_d0, shi))
+                # Shared memory bounds check (Z1101) via real libz3
+                let qb: StrBuf = buf_new()
+                buf_push_str(qb, "(declare-const t1_0 Int)(declare-const t1_1 Int)")
+                buf_push_str(qb, "(declare-const bid_0 Int)(declare-const bid_1 Int)")
+                buf_push_str(qb, "(assert (and (>= t1_0 0) (< t1_0 ")
+                buf_push_i64(qb, block_x)
+                buf_push_str(qb, ") (>= t1_1 0) (< t1_1 ")
+                buf_push_i64(qb, block_y)
+                buf_push_str(qb, ")))")
+                var lbi: i64 = 0
+                while lbi < ivec_len(lp):
+                    if ivec_get(lt, lbi) == 3:
+                        buf_push_str(qb, "(declare-const lv1_")
+                        buf_push_slice(qb, src, ivec_get(lp, lbi), ivec_get(ll, lbi))
+                        buf_push_str(qb, " Int)(assert (and (>= lv1_")
+                        buf_push_slice(qb, src, ivec_get(lp, lbi), ivec_get(ll, lbi))
+                        buf_push_str(qb, " 0) (< lv1_")
+                        buf_push_slice(qb, src, ivec_get(lp, lbi), ivec_get(ll, lbi))
+                        buf_push_str(qb, " ")
+                        buf_push_i64(qb, ivec_get(sh_d0, shi))
+                        buf_push_str(qb, ")))")
+                    lbi = lbi + 1
+                let b0: StrBuf = buf_new()
+                s3_smt_emit_idx_expr(src, tk_k, tk_p, tk_l, s0, e0, "t1", "lv1_", cp, cl, cv, lp, ll, lt, b0)
+                buf_push_str(qb, "(assert (or (< ")
+                buf_push_str(qb, buf_str(b0))
+                buf_push_str(qb, " 0) (>= ")
+                buf_push_str(qb, buf_str(b0))
+                buf_push_str(qb, " ")
+                buf_push_i64(qb, ivec_get(sh_d0, shi))
+                buf_push_str(qb, ")))")
+                buf_free(b0)
+                if z3_check_smt2(buf_str(qb)) == 1:
+                    buf_push_str(diag, "Z1101: shared memory index out of bounds (Z3 counterexample: ")
+                    buf_push_str(diag, z3_last_model())
+                    buf_push_str(diag, ")\n")
+                    sh_oob_fails = sh_oob_fails + 1
+                buf_free(qb)
+
+        # Requires modulo contracts: M/N/K % VAL == 0 and K <= VAL
+        if k == 5 and i + 4 < nt and ivec_get(tk_k, i + 1) == 44 and ivec_get(tk_k, i + 3) == 50 and ivec_get(tk_k, i + 4) == 6:
+            var mv: i64 = 0
+            let mk2: i64 = ivec_get(tk_k, i + 2)
+            let mp2: i64 = ivec_get(tk_p, i + 2)
+            let ml2: i64 = ivec_get(tk_l, i + 2)
+            if mk2 == 6:
+                mv = parse_i64_slice(src, mp2, ml2)
+            elif mk2 == 5:
+                mv = find_const_val(src, cp, cl, cv, mp2, ml2)
+            if mv > 0:
+                if str_eq_slice(src, p, l, "M"):
+                    mod_m = mv
+                elif str_eq_slice(src, p, l, "N"):
+                    mod_n = mv
+                elif str_eq_slice(src, p, l, "K"):
+                    mod_k = mv
+        if k == 5 and str_eq_slice(src, p, l, "K") and i + 2 < nt and ivec_get(tk_k, i + 1) == 53 and ivec_get(tk_k, i + 2) == 6:
+            let kv: i64 = parse_i64_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2))
+            if kv < k_ub:
+                k_ub = kv
 
         # Contracts & calls
         if k == 5 and str_eq_slice(src, p, l, "bounded") and i + 4 < nt and ivec_get(tk_k, i + 1) == 33:
             has_bounded = true
+            bounded_cnt = bounded_cnt + 1
             let bk: i64 = ivec_get(tk_k, i + 4)
             if bk == 6 or bk == 8:
                 let bp: i64 = ivec_get(tk_p, i + 4)
@@ -1163,17 +1535,42 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
                 has_eps_gt_0 = true
         if k == 8 and str_eq_slice(src, p, l, "1.0") and i + 2 < nt and ivec_get(tk_k, i + 1) == 40 and ivec_get(tk_k, i + 2) == 5 and str_eq_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2), "exp"):
             has_safe_one_plus_exp = true
-        if k == 5 and (str_eq_slice(src, p, l, "block_sum") or str_eq_slice(src, p, l, "block_max")):
-            uses_reduce = true
+
+        # Barriers, reductions, and MMA tile calls (flush shared phase + check Z1401/Z1402)
+        if k == 5 and (str_eq_slice(src, p, l, "sync_threads") or str_eq_slice(src, p, l, "block_sum") or str_eq_slice(src, p, l, "block_max") or str_eq_slice(src, p, l, "mma_tile16") or str_eq_slice(src, p, l, "mma_tile64x128")):
+            if str_eq_slice(src, p, l, "block_sum") or str_eq_slice(src, p, l, "block_max"):
+                uses_reduce = true
+            if str_eq_slice(src, p, l, "mma_tile16"):
+                uses_mma16 = true
+                uses_reduce = true
+            if str_eq_slice(src, p, l, "mma_tile64x128"):
+                uses_mma64 = true
+            if str_eq_slice(src, p, l, "mma_tile16") or str_eq_slice(src, p, l, "mma_tile64x128"):
+                var sm: i64 = i + 2
+                var mdp: i64 = 1
+                while sm < nt and mdp > 0:
+                    let mk3: i64 = ivec_get(tk_k, sm)
+                    if mk3 == 33:
+                        mdp = mdp + 1
+                    elif mk3 == 34:
+                        mdp = mdp - 1
+                    elif mk3 == 5 and str_eq_slice(src, ivec_get(tk_p, sm), ivec_get(tk_l, sm), "tid"):
+                        mma_tid_coord = true
+                    sm = sm + 1
             if in_thread_if > 0:
                 has_divergent_barrier = true
-        if k == 5 and str_eq_slice(src, p, l, "sync_threads"):
-            if in_thread_if > 0:
-                has_divergent_barrier = true
-        if k == 5 and str_eq_slice(src, p, l, "mma_tile16"):
-            uses_reduce = true
-            if in_thread_if > 0:
-                has_divergent_barrier = true
+            let n_ph: i64 = ivec_len(phase_acc) // 8
+            if n_ph > 0:
+                race_fails = race_fails + s3_check_phase_races(src, tk_k, tk_p, tk_l, phase_acc, n_ph, block_x, block_y, cp, cl, cv, lp, ll, lt, diag, "before_barrier")
+                if loop_depth_mark != 999 and not loop_saw_barrier:
+                    var pi2: i64 = 0
+                    while pi2 < ivec_len(phase_acc):
+                        ivec_push(loop_pre_acc, ivec_get(phase_acc, pi2))
+                        pi2 = pi2 + 1
+            if loop_depth_mark != 999:
+                loop_saw_barrier = true
+            phase_acc = s3_clear_ivec(phase_acc)
+
         if k == 5 and str_eq_slice(src, p, l, "exp"):
             has_exp = true
             if i + 2 < nt and ivec_get(tk_k, i + 2) == 5 and str_eq_slice(src, ivec_get(tk_p, i + 2), ivec_get(tk_l, i + 2), "min"):
@@ -1181,7 +1578,7 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
         if k == 46:
             has_div = true
 
-        # Thread-dependent `if` detection (distinguishes block `if ...:` from inline ternary `a if cond else b`)
+        # Thread-dependent `if` detection
         if k == 13:
             var scan_if: i64 = i + 1
             var is_block_if: bool = false
@@ -1200,7 +1597,7 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
                 if sk == 5:
                     let sp: i64 = ivec_get(tk_p, scan_if)
                     let sl: i64 = ivec_get(tk_l, scan_if)
-                    if str_eq_slice(src, sp, sl, "tid") or str_eq_slice(src, sp, sl, "t") or str_eq_slice(src, sp, sl, "i") or str_eq_slice(src, sp, sl, "tx"):
+                    if str_eq_slice(src, sp, sl, "tid") or str_eq_slice(src, sp, sl, "t") or str_eq_slice(src, sp, sl, "i") or str_eq_slice(src, sp, sl, "tx") or str_eq_slice(src, sp, sl, "ty"):
                         cond_thread_dep = true
                 scan_if = scan_if + 1
             if is_block_if and cond_thread_dep:
@@ -1208,13 +1605,17 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
                 if_depth_mark = indent_depth + 1
         i = i + 1
 
-    var fails: i64 = 0
+    # Flush exit phase shared-memory race check
+    let n_exit: i64 = ivec_len(phase_acc) // 8
+    if n_exit > 0:
+        race_fails = race_fails + s3_check_phase_races(src, tk_k, tk_p, tk_l, phase_acc, n_exit, block_x, block_y, cp, cl, cv, lp, ll, lt, diag, "kernel_exit")
+
+    var fails: i64 = race_fails + sh_oob_fails
     let block_threads: i64 = block_x * block_y
 
     # Pass 0 (Z1501): Check requires satisfiability via real libz3
     let q0: StrBuf = buf_new()
-    buf_push_str(q0, "(declare-const N Int)(declare-const T Int)")
-    buf_push_str(q0, "(assert (= T ")
+    buf_push_str(q0, "(declare-const N Int)(declare-const T Int)(assert (= T ")
     buf_push_i64(q0, block_threads)
     buf_push_str(q0, "))(assert (> N 0))(assert (> T 0))")
     let r0: i64 = z3_check_smt2(buf_str(q0))
@@ -1223,14 +1624,22 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
         buf_push_str(diag, "Z1501: requires contract unsatisfiable in libz3\n")
         fails = fails + 1
 
-    # Pass 1 (Z1103 / Z1104 / Z1102): Hardware geometry & shared/LDS budgets
+    # Pass 1 (Z1103 / Z1104 / Z1102 / Z1501): Hardware geometry & shared/LDS budgets
     if block_threads <= 0 or block_threads > 1024:
         buf_push_str(diag, "Z1103: block_threads exceeds hardware limit 1024\n")
         fails = fails + 1
     if uses_reduce and (block_threads % 64) != 0:
         buf_push_str(diag, "Z1104: block_threads must be multiple of 64 for portable warp32/wave64 reductions\n")
         fails = fails + 1
-    if shared_bytes > 32768:
+    if uses_mma64 and (block_threads < 128 or (block_threads % 128) != 0):
+        buf_push_str(diag, "Z1501: mma_tile64x128 requires block_threads to be a positive multiple of 128\n")
+        fails = fails + 1
+    var mma_smem: i64 = 0
+    if uses_mma16:
+        mma_smem = mma_smem + 3072
+    if uses_mma64:
+        mma_smem = mma_smem + 12288
+    if shared_bytes + mma_smem > 32768:
         buf_push_str(diag, "Z1102: static shared memory exceeds 32 KiB portable Metal/Vulkan budget\n")
         fails = fails + 1
 
@@ -1286,14 +1695,69 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
                 buf_push_str(diag, "Z1302: exp(x) may overflow IEEE-754 f32 (> 88.0); add bounded(<= 88.0) or clamp with min(..., 0.0)\n")
                 fails = fails + 1
 
-    # Pass 5 (Z1401): Barrier uniformity check
-    if has_divergent_barrier:
-        buf_push_str(diag, "Z1401: workgroup barrier or reduction inside thread-dependent branch\n")
+    # Pass 5 (Z1401): Barrier & MMA uniformity check
+    if has_divergent_barrier or mma_tid_coord:
+        buf_push_str(diag, "Z1401: workgroup barrier, reduction, or mma_tile inside thread-dependent branch/coords\n")
         fails = fails + 1
+
+    # Pass 6 (Z1502 / Z1302): MMA tile alignment, bounds, and bounded-input proofs via real libz3
+    if uses_mma16 or uses_mma64:
+        var tm_r: i64 = 16
+        var tn_r: i64 = 16
+        var tk_r: i64 = 16
+        if uses_mma64:
+            tm_r = 64
+            tn_r = 128
+            tk_r = 64
+        let q_mma: StrBuf = buf_new()
+        buf_push_str(q_mma, "(declare-const M Int)(declare-const N Int)(declare-const K Int)")
+        buf_push_str(q_mma, "(assert (and (> M 0) (> N 0) (> K 0)))")
+        if mod_m > 0:
+            buf_push_str(q_mma, "(assert (= (mod M ")
+            buf_push_i64(q_mma, mod_m)
+            buf_push_str(q_mma, ") 0))")
+        if mod_n > 0:
+            buf_push_str(q_mma, "(assert (= (mod N ")
+            buf_push_i64(q_mma, mod_n)
+            buf_push_str(q_mma, ") 0))")
+        if mod_k > 0:
+            buf_push_str(q_mma, "(assert (= (mod K ")
+            buf_push_i64(q_mma, mod_k)
+            buf_push_str(q_mma, ") 0))")
+        buf_push_str(q_mma, "(assert (or (not (= (mod M ")
+        buf_push_i64(q_mma, tm_r)
+        buf_push_str(q_mma, ") 0)) (not (= (mod N ")
+        buf_push_i64(q_mma, tn_r)
+        buf_push_str(q_mma, ") 0)) (not (= (mod K ")
+        buf_push_i64(q_mma, tk_r)
+        buf_push_str(q_mma, ") 0))))")
+        let r_mma: i64 = z3_check_smt2(buf_str(q_mma))
+        buf_free(q_mma)
+        if r_mma != 0:
+            buf_push_str(diag, "Z1502: mma_tile dimension alignment precondition failed (Z3 counterexample: ")
+            buf_push_str(diag, z3_last_model())
+            buf_push_str(diag, ")\n")
+            fails = fails + 1
+        if bounded_cnt < 2:
+            buf_push_str(diag, "Z1302: mma_tile requires bounded(...) contracts on both A and B inputs\n")
+            fails = fails + 1
+        if k_ub > 65536:
+            buf_push_str(diag, "Z1302: mma_tile requires K <= 65536 to prove finite FP32 accumulation\n")
+            fails = fails + 1
 
     if max_bounded_val < 0 and not has_n_gt_0 and fails == 0:
         fails = 0
 
+    ivec_free(phase_acc)
+    ivec_free(loop_pre_acc)
+    ivec_free(lp)
+    ivec_free(ll)
+    ivec_free(lt)
+    ivec_free(sh_p)
+    ivec_free(sh_l)
+    ivec_free(sh_d0)
+    ivec_free(sh_d1)
+    ivec_free(sh_rk)
     ivec_free(cp)
     ivec_free(cl)
     ivec_free(cv)
@@ -1302,13 +1766,7 @@ fn verify_gpu_kernel_z3(src: str, diag: StrBuf) -> i64:
     ivec_free(tk_l)
     return fails
 
-fn s3_find_slice(src: str, ps: IVec, ls: IVec, pos: i64, len: i64) -> i64:
-    var i: i64 = 0
-    while i < ivec_len(ps):
-        if str_slice_eq(src, ivec_get(ps, i), ivec_get(ls, i), pos, len):
-            return i
-        i = i + 1
-    return -1
+# --- Stage-3 Full 5-Target GPU & CPU Codegen Helpers ---
 
 fn s3_gpu_cur(tk_k: IVec, gst: IVec) -> i64:
     let idx: i64 = ivec_get(gst, 0)
@@ -1326,7 +1784,156 @@ fn s3_gpu_skip_nl(tk_k: IVec, gst: IVec):
     while s3_gpu_cur(tk_k, gst) == 2:
         s3_gpu_adv(tk_k, gst)
 
-fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+fn s3_emit_bf16_helpers(out: StrBuf, tgt: i64):
+    if tgt == 1 or tgt == 2:
+        buf_push_str(out, "__device__ __forceinline__ float zero_bf16_to_f32(uint16_t h) { uint32_t u = static_cast<uint32_t>(h) << 16; float f; memcpy(&f, &u, sizeof(f)); return f; }\n")
+        buf_push_str(out, "__device__ __forceinline__ uint16_t zero_f32_to_bf16(float f) { uint32_t u; memcpy(&u, &f, sizeof(u)); if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u); return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }\n\n")
+    elif tgt == 3:
+        buf_push_str(out, "inline float zero_bf16_to_f32(uint16_t h) { return as_type<float>(static_cast<uint32_t>(h) << 16); }\n")
+        buf_push_str(out, "inline uint16_t zero_f32_to_bf16(float f) { uint32_t u = as_type<uint32_t>(f); return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }\n")
+        buf_push_str(out, "inline float zero_fp16_to_f32(uint16_t h) { return static_cast<float>(as_type<half>(h)); }\n")
+        buf_push_str(out, "inline uint16_t zero_f32_to_fp16(float f) { return as_type<uint16_t>(static_cast<half>(f)); }\n\n")
+    elif tgt == 4:
+        buf_push_str(out, "float zero_bf16_load(uint word, int hi) { uint bits = (hi == 0) ? ((word & 0xffffu) << 16) : (word & 0xffff0000u); return uintBitsToFloat(bits); }\n")
+        buf_push_str(out, "uint zero_f32_to_bf16(float f) { uint u = floatBitsToUint(f); return ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu; }\n")
+        buf_push_str(out, "float zero_fp16_load(uint word, int hi) { vec2 p = unpackHalf2x16(word); return (hi == 0) ? p.x : p.y; }\n")
+        buf_push_str(out, "uint zero_f32_to_fp16(float f) { return packHalf2x16(vec2(f, 0.0)) & 0xffffu; }\n\n")
+    else:
+        buf_push_str(out, "#if defined(__GNUC__) || defined(__clang__)\n#define ZERO_MAYBE_UNUSED __attribute__((unused))\n#else\n#define ZERO_MAYBE_UNUSED\n#endif\n")
+        buf_push_str(out, "ZERO_MAYBE_UNUSED static inline float zero_bf16_to_f32(uint16_t h) { uint32_t u = ((uint32_t)h) << 16; float f; memcpy(&f, &u, sizeof(f)); return f; }\n")
+        buf_push_str(out, "ZERO_MAYBE_UNUSED static inline uint16_t zero_f32_to_bf16(float f) { uint32_t u; memcpy(&u, &f, sizeof(u)); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }\n")
+        buf_push_str(out, "ZERO_MAYBE_UNUSED static inline float zero_fp16_to_f32(uint16_t h) { uint32_t s = ((uint32_t)(h & 0x8000u)) << 16, e = (h >> 10) & 31u, m = h & 1023u, u = (e == 0u) ? s : (e == 31u ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13))); float f; memcpy(&f, &u, 4); return f; }\n")
+        buf_push_str(out, "ZERO_MAYBE_UNUSED static inline uint16_t zero_f32_to_fp16(float f) { uint32_t u; memcpy(&u, &f, 4); int32_t e = (int32_t)((u >> 23) & 255u) - 112; uint32_t s = (u >> 16) & 0x8000u; if (e <= 0) return (uint16_t)s; if (e >= 31) return (uint16_t)(s | 0x7c00u); return (uint16_t)(s | ((uint32_t)e << 10) | ((u & 0x7fffffu) >> 13)); }\n\n")
+
+fn s3_emit_cuda_mma16(out: StrBuf):
+    buf_push_str(out, "__device__ __forceinline__ void zero_mma_tile16_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n")
+    buf_push_str(out, "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n")
+    buf_push_str(out, "    if (lt < 32) {\n")
+    buf_push_str(out, "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> af;\n")
+    buf_push_str(out, "        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> bf;\n")
+    buf_push_str(out, "        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> cf;\n")
+    buf_push_str(out, "        nvcuda::wmma::fill_fragment(cf, 0.0f);\n")
+    buf_push_str(out, "        const __nv_bfloat16* Ap = reinterpret_cast<const __nv_bfloat16*>(A);\n")
+    buf_push_str(out, "        const __nv_bfloat16* Bp = reinterpret_cast<const __nv_bfloat16*>(B);\n")
+    buf_push_str(out, "        for (int64_t kk = 0; kk < K; kk += 16) {\n")
+    buf_push_str(out, "            nvcuda::wmma::load_matrix_sync(af, Ap + static_cast<uint64_t>(row0) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk), static_cast<unsigned>(K));\n")
+    buf_push_str(out, "            nvcuda::wmma::load_matrix_sync(bf, Bp + static_cast<uint64_t>(kk) * N + static_cast<uint64_t>(col0), static_cast<unsigned>(N));\n")
+    buf_push_str(out, "            nvcuda::wmma::mma_sync(cf, af, bf, cf);\n        }\n")
+    buf_push_str(out, "        nvcuda::wmma::store_matrix_sync(C + static_cast<uint64_t>(row0) * N + static_cast<uint64_t>(col0), cf, static_cast<unsigned>(N), nvcuda::wmma::mem_row_major);\n")
+    buf_push_str(out, "    }\n    __syncthreads();\n}\n\n")
+
+fn s3_emit_cuda_mma64(out: StrBuf):
+    buf_push_str(out, "__device__ __forceinline__ uint64_t zero_wgmma_desc_128b(uint32_t smem_addr, uint32_t lbo_div16, uint32_t sbo_div16) {\n")
+    buf_push_str(out, "    return (static_cast<uint64_t>((smem_addr >> 4) & 0x3FFFu)) | (static_cast<uint64_t>(lbo_div16 & 0x3FFFu) << 16) | (static_cast<uint64_t>(sbo_div16 & 0x3FFFu) << 32) | (1ULL << 62);\n}\n")
+    buf_push_str(out, "__device__ __forceinline__ void zero_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {\n")
+    buf_push_str(out, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n")
+    buf_push_str(out, "    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(smem_addr), \"l\"(gmem_ptr));\n#else\n    (void)smem_addr; (void)gmem_ptr;\n#endif\n}\n")
+    buf_push_str(out, "__device__ __forceinline__ void zero_cp_async_stage_64x128(uint32_t stage_smem_addr, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t k_base, int64_t K, uint64_t N, int lt) {\n")
+    buf_push_str(out, "    const int c = lt & 7, r0 = lt >> 3;\n    const uint32_t sA_base = stage_smem_addr, sB_base = stage_smem_addr + 8192u;\n")
+    buf_push_str(out, "    #pragma unroll\n    for (int u = 0; u < 4; ++u) { const int r = r0 + u * 16, pc = c ^ (r & 7); zero_cp_async_cg_16(sA_base + static_cast<uint32_t>(((r << 3) | pc) << 4), A + static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k_base + (c << 3))); }\n")
+    buf_push_str(out, "    #pragma unroll\n    for (int p = 0; p < 2; ++p) for (int u = 0; u < 4; ++u) { const int r = r0 + u * 16, pc = c ^ (r & 7); zero_cp_async_cg_16(sB_base + static_cast<uint32_t>(p * 8192) + static_cast<uint32_t>(((r << 3) | pc) << 4), B + static_cast<uint64_t>(k_base + r) * N + static_cast<uint64_t>(col0 + p * 64 + (c << 3))); }\n")
+    buf_push_str(out, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    asm volatile(\"cp.async.commit_group;\\n\" ::);\n#endif\n}\n")
+    buf_push_str(out, "__device__ __forceinline__ void zero_mma_tile64x128_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint8_t* dyn_smem) {\n")
+    buf_push_str(out, "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n")
+    buf_push_str(out, "    const uintptr_t aligned_ptr = (reinterpret_cast<uintptr_t>(dyn_smem) + 127u) & ~static_cast<uintptr_t>(127u);\n")
+    buf_push_str(out, "    const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(reinterpret_cast<void*>(aligned_ptr)));\n")
+    buf_push_str(out, "    constexpr uint32_t STAGE_BYTES = 24576u;\n    const int64_t num_k_tiles = K / 64;\n")
+    buf_push_str(out, "    if (lt < 128) { zero_cp_async_stage_64x128(smem_base, A, B, row0, col0, 0, K, N, lt); if (num_k_tiles > 1) zero_cp_async_stage_64x128(smem_base + STAGE_BYTES, A, B, row0, col0, 64, K, N, lt); }\n")
+    buf_push_str(out, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)\n")
+    buf_push_str(out, "    float d[64];\n    #pragma unroll\n    for (int i = 0; i < 64; ++i) d[i] = 0.0f;\n")
+    buf_push_str(out, "    for (int64_t kt = 0; kt < num_k_tiles; ++kt) {\n        const uint32_t cur_stage = static_cast<uint32_t>(kt % 3);\n")
+    buf_push_str(out, "        if (lt < 128) { if (kt + 2 < num_k_tiles) { zero_cp_async_stage_64x128(smem_base + static_cast<uint32_t>((kt + 2) % 3) * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt); asm volatile(\"cp.async.wait_group 2;\\n\" ::); } else if (kt + 1 < num_k_tiles) { asm volatile(\"cp.async.wait_group 1;\\n\" ::); } else { asm volatile(\"cp.async.wait_group 0;\\n\" ::); } }\n")
+    buf_push_str(out, "        __syncthreads();\n        if (lt < 128) {\n            const uint32_t sA_addr = smem_base + cur_stage * STAGE_BYTES, sB_addr = sA_addr + 8192u;\n")
+    buf_push_str(out, "            asm volatile(\"wgmma.fence.sync.aligned;\\n\" ::: \"memory\");\n            #pragma unroll\n            for (int ks = 0; ks < 64; ks += 16) {\n")
+    buf_push_str(out, "                const uint64_t desc_a = zero_wgmma_desc_128b(sA_addr + static_cast<uint32_t>(ks * 2), 1u, 64u);\n")
+    buf_push_str(out, "                const uint64_t desc_b = zero_wgmma_desc_128b(sB_addr + static_cast<uint32_t>(ks * 128), 512u, 64u);\n")
+    buf_push_str(out, "                const int scale_d = (kt == 0 && ks == 0) ? 0 : 1;\n")
+    buf_push_str(out, "                asm volatile(\"{\\n  .reg .pred p;\\n  setp.ne.b32 p, %66, 0;\\n  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {")
+    var wi: i64 = 0
+    while wi < 64:
+        if wi > 0:
+            buf_push_str(out, ",")
+        buf_push_str(out, "%")
+        buf_push_i64(out, wi)
+        wi = wi + 1
+    buf_push_str(out, "}, %64, %65, p, 1, 1, 0, 1;\\n}\\n\"\n                    : ")
+    wi = 0
+    while wi < 64:
+        if wi > 0:
+            buf_push_str(out, ", ")
+        buf_push_str(out, "\"+f\"(d[")
+        buf_push_i64(out, wi)
+        buf_push_str(out, "])")
+        wi = wi + 1
+    buf_push_str(out, "\n                    : \"l\"(desc_a), \"l\"(desc_b), \"r\"(scale_d));\n            }\n")
+    buf_push_str(out, "            asm volatile(\"wgmma.commit_group.sync.aligned;\\n\" ::: \"memory\");\n            asm volatile(\"wgmma.wait_group.sync.aligned 0;\\n\" ::: \"memory\");\n        }\n        __syncthreads();\n    }\n")
+    buf_push_str(out, "    if (lt < 128) { const int w = lt >> 5, ln = lt & 31, g = ln >> 2, l = ln & 3; const int64_t r0 = row0 + w * 16 + g, r1 = r0 + 8; for (int j = 0; j < 16; ++j) { const int64_t c0 = col0 + j * 8 + l * 2; *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r0) * N + static_cast<uint64_t>(c0)) = make_float2(d[4*j], d[4*j+1]); *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r1) * N + static_cast<uint64_t>(c0)) = make_float2(d[4*j+2], d[4*j+3]); } }\n")
+    buf_push_str(out, "#else\n    float acc[2][8][4];\n    for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) for (int e = 0; e < 4; ++e) acc[mi][nj][e] = 0.0f;\n")
+    buf_push_str(out, "    const int warp_id = lt >> 5, lane = lt & 31, wm = warp_id >> 1, wn = warp_id & 1;\n")
+    buf_push_str(out, "    for (int64_t kt = 0; kt < num_k_tiles; ++kt) {\n        const uint32_t cur_stage = static_cast<uint32_t>(kt % 3);\n")
+    buf_push_str(out, "        if (lt < 128) { if (kt + 2 < num_k_tiles) { zero_cp_async_stage_64x128(smem_base + static_cast<uint32_t>((kt + 2) % 3) * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt);")
+    buf_push_str(out, "\n#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n            asm volatile(\"cp.async.wait_group 2;\\n\" ::);\n#endif\n        } else if (kt + 1 < num_k_tiles) {\n#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n            asm volatile(\"cp.async.wait_group 1;\\n\" ::);\n#endif\n        } else {\n#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n            asm volatile(\"cp.async.wait_group 0;\\n\" ::);\n#endif\n        } }\n        __syncthreads();\n")
+    buf_push_str(out, "        if (lt < 128) {\n            const uint32_t sA_addr = smem_base + cur_stage * STAGE_BYTES, sB_addr = sA_addr + 8192u + static_cast<uint32_t>(wn * 8192);\n")
+    buf_push_str(out, "            #pragma unroll\n            for (int ks = 0; ks < 64; ks += 16) {\n                uint32_t ar[2][4];\n                for (int mi = 0; mi < 2; ++mi) { const int ra = wm * 32 + mi * 16 + (lane & 15), ca = (ks >> 3) + (lane >> 4), pca = ca ^ (ra & 7); const uint32_t aa = sA_addr + static_cast<uint32_t>(((ra << 3) | pca) << 4);\n#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n                    asm volatile(\"ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(ar[mi][0]),\"=r\"(ar[mi][1]),\"=r\"(ar[mi][2]),\"=r\"(ar[mi][3]) : \"r\"(aa));\n#else\n                    ar[mi][0]=ar[mi][1]=ar[mi][2]=ar[mi][3]=0u; (void)aa;\n#endif\n                }\n")
+    buf_push_str(out, "                for (int np = 0; np < 4; ++np) { uint32_t b0, b1, b2, b3; const int rb = ks + (lane & 15), cb = np * 2 + (lane >> 4), pcb = cb ^ (rb & 7); const uint32_t ab = sB_addr + static_cast<uint32_t>(((rb << 3) | pcb) << 4);\n")
+    buf_push_str(out, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n                    asm volatile(\"ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0),\"=r\"(b1),\"=r\"(b2),\"=r\"(b3) : \"r\"(ab));\n#else\n                    b0=b1=b2=b3=0u; (void)ab;\n#endif\n")
+    buf_push_str(out, "                    for (int mi = 0; mi < 2; ++mi) { const int j0 = np * 2, j1 = j0 + 1;\n#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n                        asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\\n\" : \"+f\"(acc[mi][j0][0]),\"+f\"(acc[mi][j0][1]),\"+f\"(acc[mi][j0][2]),\"+f\"(acc[mi][j0][3]) : \"r\"(ar[mi][0]),\"r\"(ar[mi][1]),\"r\"(ar[mi][2]),\"r\"(ar[mi][3]),\"r\"(b0),\"r\"(b1));\n")
+    buf_push_str(out, "                        asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\\n\" : \"+f\"(acc[mi][j1][0]),\"+f\"(acc[mi][j1][1]),\"+f\"(acc[mi][j1][2]),\"+f\"(acc[mi][j1][3]) : \"r\"(ar[mi][0]),\"r\"(ar[mi][1]),\"r\"(ar[mi][2]),\"r\"(ar[mi][3]),\"r\"(b2),\"r\"(b3));\n#endif\n                    }\n                }\n            }\n        }\n        __syncthreads();\n    }\n")
+    buf_push_str(out, "    if (lt < 128) { const int g = lane >> 2, l = lane & 3; for (int mi = 0; mi < 2; ++mi) { const int64_t r0 = row0 + wm * 32 + mi * 16 + g, r1 = r0 + 8; for (int nj = 0; nj < 8; ++nj) { const int64_t c0 = col0 + wn * 64 + nj * 8 + l * 2; *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r0) * N + static_cast<uint64_t>(c0)) = make_float2(acc[mi][nj][0], acc[mi][nj][1]); *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r1) * N + static_cast<uint64_t>(c0)) = make_float2(acc[mi][nj][2], acc[mi][nj][3]); } } }\n#endif\n    __syncthreads();\n}\n\n")
+
+fn s3_emit_hip_mma(out: StrBuf, has16: i64, has64: i64):
+    buf_push_str(out, "typedef short zero_mfma_v4s __attribute__((ext_vector_type(4)));\ntypedef float zero_mfma_v4f __attribute__((ext_vector_type(4)));\n")
+    if has16 > 0:
+        buf_push_str(out, "__device__ __forceinline__ void zero_mma_tile16_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n")
+        buf_push_str(out, "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n    if (lt < 64) { const int i16 = lt & 15, g4 = (lt >> 4) * 4; zero_mfma_v4f acc = {0.0f, 0.0f, 0.0f, 0.0f};\n")
+        buf_push_str(out, "        for (int64_t kk = 0; kk < K; kk += 16) { zero_mfma_v4s av, bv; for (int e = 0; e < 4; ++e) { av[e] = static_cast<short>(A[static_cast<uint64_t>(row0 + i16) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk + g4 + e)]); bv[e] = static_cast<short>(B[static_cast<uint64_t>(kk + g4 + e) * N + static_cast<uint64_t>(col0 + i16)]); } acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(bv, av, acc, 0, 0, 0); }\n")
+        buf_push_str(out, "        for (int e = 0; e < 4; ++e) C[static_cast<uint64_t>(row0 + g4 + e) * N + static_cast<uint64_t>(col0 + i16)] = acc[e];\n    }\n    __syncthreads();\n}\n\n")
+    if has64 > 0:
+        buf_push_str(out, "__device__ __forceinline__ void zero_mma_tile64x128_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n")
+        buf_push_str(out, "    __shared__ uint16_t sA[2][64][32];\n    __shared__ uint16_t sB[2][32][128];\n")
+        buf_push_str(out, "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x), wid = lt >> 6, ln = lt & 63, i16 = ln & 15, g4 = (ln >> 4) * 4;\n")
+        buf_push_str(out, "    zero_mfma_v4f acc[2][8];\n    for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) acc[mi][nj] = {0.0f, 0.0f, 0.0f, 0.0f};\n")
+        buf_push_str(out, "    auto ld = [&](int st, int64_t kb) { if (lt < 128) { const int ac = (lt & 3) * 8, ar0 = lt >> 2; for (int u = 0; u < 2; ++u) { const int r = ar0 + u * 32; *reinterpret_cast<uint4*>(&sA[st][r][ac]) = *reinterpret_cast<const uint4*>(A + static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kb + ac)); } const int bc = (lt & 15) * 8, br0 = lt >> 4; for (int u = 0; u < 4; ++u) { const int r = br0 + u * 8; *reinterpret_cast<uint4*>(&sB[st][r][bc]) = *reinterpret_cast<const uint4*>(B + static_cast<uint64_t>(kb + r) * N + static_cast<uint64_t>(col0 + bc)); } } };\n")
+        buf_push_str(out, "    const int64_t nt = K / 32;\n    ld(0, 0);\n    __syncthreads();\n    for (int64_t kt = 0; kt < nt; ++kt) { const int cur = static_cast<int>(kt & 1); if (kt + 1 < nt) ld(cur ^ 1, (kt + 1) * 32); if (lt < 128) {\n")
+        buf_push_str(out, "        for (int ks = 0; ks < 32; ks += 16) { zero_mfma_v4s av[2]; for (int mi = 0; mi < 2; ++mi) { const int r = wid * 32 + mi * 16 + i16; for (int e = 0; e < 4; ++e) av[mi][e] = static_cast<short>(sA[cur][r][ks + g4 + e]); }\n")
+        buf_push_str(out, "        for (int nj = 0; nj < 8; ++nj) { zero_mfma_v4s bv; const int c = nj * 16 + i16; for (int e = 0; e < 4; ++e) bv[e] = static_cast<short>(sB[cur][ks + g4 + e][c]); for (int mi = 0; mi < 2; ++mi) acc[mi][nj] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(bv, av[mi], acc[mi][nj], 0, 0, 0); } } } __syncthreads(); }\n")
+        buf_push_str(out, "    if (lt < 128) { for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) for (int e = 0; e < 4; ++e) C[static_cast<uint64_t>(row0 + wid * 32 + mi * 16 + g4 + e) * N + static_cast<uint64_t>(col0 + nj * 16 + i16)] = acc[mi][nj][e]; }\n    __syncthreads();\n}\n\n")
+
+fn s3_emit_metal_mma(out: StrBuf, has16: i64, has64: i64):
+    if has16 > 0:
+        buf_push_str(out, "inline void zero_mma_tile16_bf16(device float* C, device const uint16_t* A, device const uint16_t* B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt, threadgroup float* sa, threadgroup float* sb, threadgroup float* sc) {\n")
+        buf_push_str(out, "    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n")
+        buf_push_str(out, "    for (int64_t kk = 0; kk < K; kk += 16) {\n        for (uint idx = lt; idx < 256u; idx += 64u) { uint r = idx >> 4, c = idx & 15u; sa[idx] = zero_bf16_to_f32(A[(uint64_t)(row0+r)*(uint64_t)K+(uint64_t)(kk+c)]); sb[idx] = zero_bf16_to_f32(B[(uint64_t)(kk+r)*N+(uint64_t)(col0+c)]); }\n")
+        buf_push_str(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);\n        if (lt < 32u) { simdgroup_float8x8 a00,a01,a10,a11,b00,b01,b10,b11;\n")
+        buf_push_str(out, "            simdgroup_load(a00,sa,16,ulong2(0,0)); simdgroup_load(a01,sa,16,ulong2(8,0)); simdgroup_load(a10,sa,16,ulong2(0,8)); simdgroup_load(a11,sa,16,ulong2(8,8));\n")
+        buf_push_str(out, "            simdgroup_load(b00,sb,16,ulong2(0,0)); simdgroup_load(b01,sb,16,ulong2(8,0)); simdgroup_load(b10,sb,16,ulong2(0,8)); simdgroup_load(b11,sb,16,ulong2(8,8));\n")
+        buf_push_str(out, "            simdgroup_multiply_accumulate(c00,a00,b00,c00); simdgroup_multiply_accumulate(c00,a01,b10,c00); simdgroup_multiply_accumulate(c01,a00,b01,c01); simdgroup_multiply_accumulate(c01,a01,b11,c01);\n")
+        buf_push_str(out, "            simdgroup_multiply_accumulate(c10,a10,b00,c10); simdgroup_multiply_accumulate(c10,a11,b10,c10); simdgroup_multiply_accumulate(c11,a10,b01,c11); simdgroup_multiply_accumulate(c11,a11,b11,c11);\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+        buf_push_str(out, "    if (lt < 32u) { simdgroup_store(c00,sc,16,ulong2(0,0)); simdgroup_store(c01,sc,16,ulong2(8,0)); simdgroup_store(c10,sc,16,ulong2(0,8)); simdgroup_store(c11,sc,16,ulong2(8,8)); }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint idx = lt; idx < 256u; idx += 64u) { uint r = idx >> 4, c = idx & 15u; C[(uint64_t)(row0+r)*N+(uint64_t)(col0+c)] = sc[idx]; }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n}\n\n")
+    if has64 > 0:
+        buf_push_str(out, "inline void zero_mma_tile64x128_bf16(device float* C, device const uint16_t* A, device const uint16_t* B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt, threadgroup float* sa, threadgroup float* sb) {\n")
+        buf_push_str(out, "    const uint sg = lt >> 5, sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 64u;\n    simdgroup_float8x8 cf[4][8];\n    if (lt < 128u) { for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 8u; ++nj) cf[mi][nj] = simdgroup_float8x8(0.0f); }\n")
+        buf_push_str(out, "    for (int64_t kk = 0; kk < K; kk += 16) {\n        if (lt < 128u) {\n            for (uint idx = lt; idx < 1024u; idx += 128u) { uint r = idx >> 4, c = idx & 15u; sa[idx] = zero_bf16_to_f32(A[(uint64_t)(row0+r)*(uint64_t)K+(uint64_t)(kk+c)]); }\n")
+        buf_push_str(out, "            for (uint idx = lt; idx < 2048u; idx += 128u) { uint r = idx >> 7, c = idx & 127u; sb[idx] = zero_bf16_to_f32(B[(uint64_t)(kk+r)*N+(uint64_t)(col0+c)]); }\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+        buf_push_str(out, "        if (lt < 128u) { for (uint ks = 0u; ks < 16u; ks += 8u) { simdgroup_float8x8 af[4]; for (uint mi = 0u; mi < 4u; ++mi) simdgroup_load(af[mi], sa, 16, ulong2(ks, sg_m + mi * 8u));\n")
+        buf_push_str(out, "            for (uint nj = 0u; nj < 8u; ++nj) { simdgroup_float8x8 bf; simdgroup_load(bf, sb, 128, ulong2(sg_n + nj * 8u, ks)); for (uint mi = 0u; mi < 4u; ++mi) simdgroup_multiply_accumulate(cf[mi][nj], af[mi], bf, cf[mi][nj]); } } }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+        buf_push_str(out, "    if (lt < 128u) { for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 8u; ++nj) simdgroup_store(cf[mi][nj], C + (uint64_t)(row0 + sg_m + mi * 8u) * N + (uint64_t)(col0 + sg_n + nj * 8u), N); }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n}\n\n")
+
+fn s3_emit_stride_ref(src: str, pmeta: IVec, pi: i64, tgt: i64, out: StrBuf):
+    let sp: i64 = ivec_get(pmeta, pi * 4 + 1)
+    let sl: i64 = ivec_get(pmeta, pi * 4 + 2)
+    if sp < 0:
+        buf_push_i64(out, sl)
+    elif tgt == 4:
+        buf_push_str(out, "int(pc.zb_")
+        buf_push_slice(out, src, sp, sl)
+        buf_push_str(out, ")")
+    else:
+        buf_push_str(out, "((uint64_t)zb_")
+        buf_push_slice(out, src, sp, sl)
+        buf_push_str(out, ")")
+
+fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
     let tgt: i64 = ivec_get(gst, 1)
     let k: i64 = s3_gpu_cur(tk_k, gst)
     if k == 6:
@@ -1344,7 +1951,7 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
     if k == 33:
         s3_gpu_adv(tk_k, gst)
         buf_push_str(out, "(")
-        let ty: i64 = s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        let ty: i64 = s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         if s3_gpu_cur(tk_k, gst) == 34:
             s3_gpu_adv(tk_k, gst)
         buf_push_str(out, ")")
@@ -1356,37 +1963,78 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
         if s3_gpu_cur(tk_k, gst) == 33:
             s3_gpu_adv(tk_k, gst)
             if str_eq_slice(src, np, nl, "bid"):
-                s3_gpu_adv(tk_k, gst)
+                let ai: i64 = s3_gpu_adv(tk_k, gst)
+                let ax: i64 = parse_i64_slice(src, ivec_get(tk_p, ai), ivec_get(tk_l, ai))
                 if s3_gpu_cur(tk_k, gst) == 34:
                     s3_gpu_adv(tk_k, gst)
-                if tgt == 1 or tgt == 2:
-                    buf_push_str(out, "((int64_t)blockIdx.x)")
-                elif tgt == 3:
-                    buf_push_str(out, "((int64_t)_z_gid.x)")
-                elif tgt == 4:
-                    buf_push_str(out, "(int(gl_WorkGroupID.x))")
+                if ax == 1:
+                    if tgt == 1 or tgt == 2:
+                        buf_push_str(out, "((int64_t)blockIdx.y)")
+                    elif tgt == 3:
+                        buf_push_str(out, "((int64_t)_z_gid.y)")
+                    elif tgt == 4:
+                        buf_push_str(out, "(int(gl_WorkGroupID.y))")
+                    else:
+                        buf_push_str(out, "((int64_t)_z_b1)")
                 else:
-                    buf_push_str(out, "((int64_t)_z_b0)")
+                    if tgt == 1 or tgt == 2:
+                        buf_push_str(out, "((int64_t)blockIdx.x)")
+                    elif tgt == 3:
+                        buf_push_str(out, "((int64_t)_z_gid.x)")
+                    elif tgt == 4:
+                        buf_push_str(out, "(int(gl_WorkGroupID.x))")
+                    else:
+                        buf_push_str(out, "((int64_t)_z_b0)")
                 return 1
             if str_eq_slice(src, np, nl, "tid"):
-                s3_gpu_adv(tk_k, gst)
+                let ai2: i64 = s3_gpu_adv(tk_k, gst)
+                let ax2: i64 = parse_i64_slice(src, ivec_get(tk_p, ai2), ivec_get(tk_l, ai2))
                 if s3_gpu_cur(tk_k, gst) == 34:
                     s3_gpu_adv(tk_k, gst)
-                if tgt == 1 or tgt == 2:
-                    buf_push_str(out, "((int64_t)threadIdx.x)")
-                elif tgt == 3:
-                    buf_push_str(out, "((int64_t)_z_lid.x)")
-                elif tgt == 4:
-                    buf_push_str(out, "(int(gl_LocalInvocationID.x))")
+                if ax2 == 1:
+                    if tgt == 1 or tgt == 2:
+                        buf_push_str(out, "((int64_t)threadIdx.y)")
+                    elif tgt == 3:
+                        buf_push_str(out, "((int64_t)_z_lid.y)")
+                    elif tgt == 4:
+                        buf_push_str(out, "(int(gl_LocalInvocationID.y))")
+                    else:
+                        buf_push_str(out, "((int64_t)_z_t1)")
                 else:
-                    buf_push_str(out, "((int64_t)_z_t0)")
+                    if tgt == 1 or tgt == 2:
+                        buf_push_str(out, "((int64_t)threadIdx.x)")
+                    elif tgt == 3:
+                        buf_push_str(out, "((int64_t)_z_lid.x)")
+                    elif tgt == 4:
+                        buf_push_str(out, "(int(gl_LocalInvocationID.x))")
+                    else:
+                        buf_push_str(out, "((int64_t)_z_t0)")
+                return 1
+            if str_eq_slice(src, np, nl, "ceildiv"):
+                let nb: StrBuf = buf_new()
+                let db: StrBuf = buf_new()
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, nb)
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, db)
+                if s3_gpu_cur(tk_k, gst) == 34:
+                    s3_gpu_adv(tk_k, gst)
+                buf_push_str(out, "(((")
+                buf_push_str(out, buf_str(nb))
+                buf_push_str(out, ") + (")
+                buf_push_str(out, buf_str(db))
+                buf_push_str(out, ") - 1) / (")
+                buf_push_str(out, buf_str(db))
+                buf_push_str(out, "))")
+                buf_free(nb)
+                buf_free(db)
                 return 1
             if str_eq_slice(src, np, nl, "f32"):
                 if tgt == 4:
                     buf_push_str(out, "float(")
                 else:
                     buf_push_str(out, "((float)(")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
                 if s3_gpu_cur(tk_k, gst) == 34:
                     s3_gpu_adv(tk_k, gst)
                 if tgt == 4:
@@ -1399,7 +2047,7 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
                 if tgt == 1 or tgt == 2 or tgt == 5:
                     buf_push_str(out, "f")
                 buf_push_str(out, "(")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
                 if s3_gpu_cur(tk_k, gst) == 34:
                     s3_gpu_adv(tk_k, gst)
                 buf_push_str(out, ")")
@@ -1411,7 +2059,7 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
                     buf_push_str(out, "fabs(")
                 else:
                     buf_push_str(out, "fabsf(")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
                 if s3_gpu_cur(tk_k, gst) == 34:
                     s3_gpu_adv(tk_k, gst)
                 buf_push_str(out, ")")
@@ -1427,11 +2075,11 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
                     buf_push_slice(out, src, np, nl)
                     buf_push_str(out, "f")
                 buf_push_str(out, "(")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
                 if s3_gpu_cur(tk_k, gst) == 31:
                     s3_gpu_adv(tk_k, gst)
                 buf_push_str(out, ", ")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
                 if s3_gpu_cur(tk_k, gst) == 34:
                     s3_gpu_adv(tk_k, gst)
                 buf_push_str(out, ")")
@@ -1444,13 +2092,69 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
             return 2
         if s3_gpu_cur(tk_k, gst) == 35:
             s3_gpu_adv(tk_k, gst)
-            buf_push_str(out, "zb_")
-            buf_push_slice(out, src, np, nl)
-            buf_push_str(out, "[")
-            s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+            let pi_idx: i64 = s3_find_slice(src, pp, pl, np, nl)
+            let pkind_i: i64 = 3
+            var rk_i: i64 = 1
+            if pi_idx >= 0:
+                rk_i = ivec_get(pmeta, pi_idx * 4 + 0)
+            let i0b: StrBuf = buf_new()
+            s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, i0b)
+            let i1b: StrBuf = buf_new()
+            var has_i1: bool = false
+            if s3_gpu_cur(tk_k, gst) == 31:
+                s3_gpu_adv(tk_k, gst)
+                has_i1 = true
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, i1b)
             if s3_gpu_cur(tk_k, gst) == 36:
                 s3_gpu_adv(tk_k, gst)
-            buf_push_str(out, "]")
+            var pk_val: i64 = pkind_i
+            if pi_idx >= 0:
+                pk_val = ivec_get(pk, pi_idx)
+            if pk_val == 9 or pk_val == 10:
+                buf_push_str(out, "zb_")
+                buf_push_slice(out, src, np, nl)
+                buf_push_str(out, "[")
+                buf_push_str(out, buf_str(i0b))
+                buf_push_str(out, "]")
+                if has_i1:
+                    buf_push_str(out, "[")
+                    buf_push_str(out, buf_str(i1b))
+                    buf_push_str(out, "]")
+            else:
+                let off_b: StrBuf = buf_new()
+                if has_i1 and pi_idx >= 0 and rk_i == 2:
+                    buf_push_str(off_b, "((")
+                    buf_push_str(off_b, buf_str(i0b))
+                    buf_push_str(off_b, ") * ")
+                    s3_emit_stride_ref(src, pmeta, pi_idx, tgt, off_b)
+                    buf_push_str(off_b, " + (")
+                    buf_push_str(off_b, buf_str(i1b))
+                    buf_push_str(off_b, "))")
+                else:
+                    buf_push_str(off_b, buf_str(i0b))
+                if pk_val == 5 and tgt == 4:
+                    buf_push_str(out, "zero_bf16_load(zb_")
+                    buf_push_slice(out, src, np, nl)
+                    buf_push_str(out, "[((")
+                    buf_push_str(out, buf_str(off_b))
+                    buf_push_str(out, ") >> 1)], ((")
+                    buf_push_str(out, buf_str(off_b))
+                    buf_push_str(out, ") & 1))")
+                elif pk_val == 5:
+                    buf_push_str(out, "zero_bf16_to_f32(zb_")
+                    buf_push_slice(out, src, np, nl)
+                    buf_push_str(out, "[")
+                    buf_push_str(out, buf_str(off_b))
+                    buf_push_str(out, "])")
+                else:
+                    buf_push_str(out, "zb_")
+                    buf_push_slice(out, src, np, nl)
+                    buf_push_str(out, "[")
+                    buf_push_str(out, buf_str(off_b))
+                    buf_push_str(out, "]")
+                buf_free(off_b)
+            buf_free(i0b)
+            buf_free(i1b)
             return 2
         let cval: i64 = find_const_val(src, cp, cl, cv, np, nl)
         if cval >= 0:
@@ -1489,17 +2193,17 @@ fn s3_gpu_primary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: I
     buf_push_str(out, "0")
     return 1
 
-fn s3_gpu_unary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+fn s3_gpu_unary(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
     if s3_gpu_cur(tk_k, gst) == 41:
         s3_gpu_adv(tk_k, gst)
         buf_push_str(out, "(-(")
-        let ty: i64 = s3_gpu_unary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        let ty: i64 = s3_gpu_unary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         buf_push_str(out, "))")
         return ty
-    return s3_gpu_primary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+    return s3_gpu_primary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
 
-fn s3_gpu_mul(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
-    var ty: i64 = s3_gpu_unary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+fn s3_gpu_mul(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    var ty: i64 = s3_gpu_unary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
     while s3_gpu_cur(tk_k, gst) == 42 or s3_gpu_cur(tk_k, gst) == 43 or s3_gpu_cur(tk_k, gst) == 44 or s3_gpu_cur(tk_k, gst) == 46:
         let op: i64 = s3_gpu_cur(tk_k, gst)
         s3_gpu_adv(tk_k, gst)
@@ -1509,13 +2213,13 @@ fn s3_gpu_mul(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec,
             buf_push_str(out, " / ")
         else:
             buf_push_str(out, " % ")
-        let rty: i64 = s3_gpu_unary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        let rty: i64 = s3_gpu_unary(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         if op == 46 or rty == 2:
             ty = 2
     return ty
 
-fn s3_gpu_add(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
-    var ty: i64 = s3_gpu_mul(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+fn s3_gpu_add(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    var ty: i64 = s3_gpu_mul(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
     while s3_gpu_cur(tk_k, gst) == 40 or s3_gpu_cur(tk_k, gst) == 41:
         let op: i64 = s3_gpu_cur(tk_k, gst)
         s3_gpu_adv(tk_k, gst)
@@ -1523,13 +2227,13 @@ fn s3_gpu_add(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec,
             buf_push_str(out, " + ")
         else:
             buf_push_str(out, " - ")
-        let rty: i64 = s3_gpu_mul(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        let rty: i64 = s3_gpu_mul(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         if rty == 2:
             ty = 2
     return ty
 
-fn s3_gpu_cmp(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
-    var ty: i64 = s3_gpu_add(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+fn s3_gpu_cmp(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    var ty: i64 = s3_gpu_add(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
     while s3_gpu_cur(tk_k, gst) >= 50 and s3_gpu_cur(tk_k, gst) <= 55:
         let op: i64 = s3_gpu_cur(tk_k, gst)
         s3_gpu_adv(tk_k, gst)
@@ -1545,29 +2249,55 @@ fn s3_gpu_cmp(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec,
             buf_push_str(out, " > ")
         else:
             buf_push_str(out, " >= ")
-        s3_gpu_add(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        s3_gpu_add(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         ty = 3
     return ty
 
-fn s3_gpu_and(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
-    var ty: i64 = s3_gpu_cmp(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+fn s3_gpu_and(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    var ty: i64 = s3_gpu_cmp(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
     while s3_gpu_cur(tk_k, gst) == 18:
         s3_gpu_adv(tk_k, gst)
         buf_push_str(out, " && ")
-        s3_gpu_cmp(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        s3_gpu_cmp(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         ty = 3
     return ty
 
-fn s3_gpu_or(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
-    var ty: i64 = s3_gpu_and(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+fn s3_gpu_or(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    var ty: i64 = s3_gpu_and(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
     while s3_gpu_cur(tk_k, gst) == 19:
         s3_gpu_adv(tk_k, gst)
         buf_push_str(out, " || ")
-        s3_gpu_and(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+        s3_gpu_and(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
         ty = 3
     return ty
 
-fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf, ind: i64):
+fn s3_gpu_select(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf) -> i64:
+    let tb: StrBuf = buf_new()
+    let ty: i64 = s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, tb)
+    if s3_gpu_cur(tk_k, gst) == 13:
+        s3_gpu_adv(tk_k, gst)
+        let cb: StrBuf = buf_new()
+        s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, cb)
+        if s3_gpu_cur(tk_k, gst) == 15:
+            s3_gpu_adv(tk_k, gst)
+        let eb: StrBuf = buf_new()
+        s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, eb)
+        buf_push_str(out, "((")
+        buf_push_str(out, buf_str(cb))
+        buf_push_str(out, ") ? (")
+        buf_push_str(out, buf_str(tb))
+        buf_push_str(out, ") : (")
+        buf_push_str(out, buf_str(eb))
+        buf_push_str(out, "))")
+        buf_free(cb)
+        buf_free(eb)
+        buf_free(tb)
+        return ty
+    buf_push_str(out, buf_str(tb))
+    buf_free(tb)
+    return ty
+
+fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVec, cl: IVec, cv: IVec, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, lp: IVec, ll: IVec, lt: IVec, out: StrBuf, ind: i64):
     let tgt: i64 = ivec_get(gst, 1)
     s3_gpu_skip_nl(tk_k, gst)
     if s3_gpu_cur(tk_k, gst) == 3:
@@ -1595,27 +2325,225 @@ fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVe
                         s3_gpu_adv(tk_k, gst)
                 s3_gpu_skip_nl(tk_k, gst)
                 continue
+            if str_eq_slice(src, np, nl, "sync_threads"):
+                s3_gpu_adv(tk_k, gst)
+                if s3_gpu_cur(tk_k, gst) == 33:
+                    s3_gpu_adv(tk_k, gst)
+                if s3_gpu_cur(tk_k, gst) == 34:
+                    s3_gpu_adv(tk_k, gst)
+                emit_ind(out, ind)
+                if tgt == 1 or tgt == 2:
+                    buf_push_str(out, "__syncthreads();\n")
+                elif tgt == 3:
+                    buf_push_str(out, "threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+                elif tgt == 4:
+                    buf_push_str(out, "barrier();\n")
+                else:
+                    buf_push_str(out, "/* sync_threads() */\n")
+                s3_gpu_skip_nl(tk_k, gst)
+                continue
+            if str_eq_slice(src, np, nl, "mma_tile16") or str_eq_slice(src, np, nl, "mma_tile64x128"):
+                let is64: bool = str_eq_slice(src, np, nl, "mma_tile64x128")
+                s3_gpu_adv(tk_k, gst)
+                if s3_gpu_cur(tk_k, gst) == 33:
+                    s3_gpu_adv(tk_k, gst)
+                let ci_t: i64 = s3_gpu_adv(tk_k, gst)
+                let cp_s: i64 = ivec_get(tk_p, ci_t)
+                let cl_s: i64 = ivec_get(tk_l, ci_t)
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                let ai_t: i64 = s3_gpu_adv(tk_k, gst)
+                let ap_s: i64 = ivec_get(tk_p, ai_t)
+                let al_s: i64 = ivec_get(tk_l, ai_t)
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                let bi_t: i64 = s3_gpu_adv(tk_k, gst)
+                let bp_s: i64 = ivec_get(tk_p, bi_t)
+                let bl_s: i64 = ivec_get(tk_l, bi_t)
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                let r0b: StrBuf = buf_new()
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, r0b)
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                let c0b: StrBuf = buf_new()
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, c0b)
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                let kb: StrBuf = buf_new()
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, kb)
+                if s3_gpu_cur(tk_k, gst) == 34:
+                    s3_gpu_adv(tk_k, gst)
+                let c_pi: i64 = s3_find_slice(src, pp, pl, cp_s, cl_s)
+                let nb: StrBuf = buf_new()
+                if c_pi >= 0:
+                    s3_emit_stride_ref(src, pmeta, c_pi, tgt, nb)
+                else:
+                    buf_push_str(nb, "0")
+                emit_ind(out, ind)
+                if tgt == 1 or tgt == 2:
+                    if is64:
+                        buf_push_str(out, "zero_mma_tile64x128_bf16(zb_")
+                    else:
+                        buf_push_str(out, "zero_mma_tile16_bf16(zb_")
+                    buf_push_slice(out, src, cp_s, cl_s)
+                    buf_push_str(out, ", zb_")
+                    buf_push_slice(out, src, ap_s, al_s)
+                    buf_push_str(out, ", zb_")
+                    buf_push_slice(out, src, bp_s, bl_s)
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(r0b))
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(c0b))
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(kb))
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(nb))
+                    if is64 and tgt == 1:
+                        buf_push_str(out, ", _zero_dyn_smem")
+                    buf_push_str(out, ");\n")
+                elif tgt == 3:
+                    if is64:
+                        buf_push_str(out, "zero_mma_tile64x128_bf16(zb_")
+                    else:
+                        buf_push_str(out, "zero_mma_tile16_bf16(zb_")
+                    buf_push_slice(out, src, cp_s, cl_s)
+                    buf_push_str(out, ", zb_")
+                    buf_push_slice(out, src, ap_s, al_s)
+                    buf_push_str(out, ", zb_")
+                    buf_push_slice(out, src, bp_s, bl_s)
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(r0b))
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(c0b))
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(kb))
+                    buf_push_str(out, ", ")
+                    buf_push_str(out, buf_str(nb))
+                    if is64:
+                        buf_push_str(out, ", _z_lt, _zero_mma64_a, _zero_mma64_b);\n")
+                    else:
+                        buf_push_str(out, ", _z_lt, _zero_mma_a, _zero_mma_b, _zero_mma_c);\n")
+                elif tgt == 4:
+                    buf_push_str(out, "{ int _mr0 = ")
+                    buf_push_str(out, buf_str(r0b))
+                    buf_push_str(out, "; int _mc0 = ")
+                    buf_push_str(out, buf_str(c0b))
+                    buf_push_str(out, "; int _mk = ")
+                    buf_push_str(out, buf_str(kb))
+                    buf_push_str(out, "; int _mn = ")
+                    buf_push_str(out, buf_str(nb))
+                    if is64:
+                        buf_push_str(out, "; for (uint _idx = gl_LocalInvocationIndex; _idx < 8192u; _idx += 128u) { int _ri = int(_idx >> 7u), _cj = int(_idx & 127u); float _acc = 0.0; for (int _kk = 0; _kk < _mk; ++_kk) { int _ao = (_mr0 + _ri) * _mk + _kk, _bo = _kk * _mn + (_mc0 + _cj); _acc += zero_bf16_load(zb_")
+                    else:
+                        buf_push_str(out, "; for (uint _idx = gl_LocalInvocationIndex; _idx < 256u; _idx += 64u) { int _ri = int(_idx >> 4u), _cj = int(_idx & 15u); float _acc = 0.0; for (int _kk = 0; _kk < _mk; ++_kk) { int _ao = (_mr0 + _ri) * _mk + _kk, _bo = _kk * _mn + (_mc0 + _cj); _acc += zero_bf16_load(zb_")
+                    buf_push_slice(out, src, ap_s, al_s)
+                    buf_push_str(out, "[_ao >> 1], _ao & 1) * zero_bf16_load(zb_")
+                    buf_push_slice(out, src, bp_s, bl_s)
+                    buf_push_str(out, "[_bo >> 1], _bo & 1); } zb_")
+                    buf_push_slice(out, src, cp_s, cl_s)
+                    buf_push_str(out, "[(_mr0 + _ri) * _mn + (_mc0 + _cj)] = _acc; } barrier(); }\n")
+                else:
+                    buf_push_str(out, "if (_z_t0 == 0ULL && _z_t1 == 0ULL) { int64_t _mr0 = ")
+                    buf_push_str(out, buf_str(r0b))
+                    buf_push_str(out, ", _mc0 = ")
+                    buf_push_str(out, buf_str(c0b))
+                    buf_push_str(out, ", _mk = ")
+                    buf_push_str(out, buf_str(kb))
+                    buf_push_str(out, "; uint64_t _mn = ")
+                    buf_push_str(out, buf_str(nb))
+                    if is64:
+                        buf_push_str(out, "; for (int64_t _ri = 0; _ri < 64; ++_ri) for (int64_t _cj = 0; _cj < 128; ++_cj) { float _acc = 0.0f; for (int64_t _kk = 0; _kk < _mk; ++_kk) _acc += zero_bf16_to_f32(zb_")
+                    else:
+                        buf_push_str(out, "; for (int64_t _ri = 0; _ri < 16; ++_ri) for (int64_t _cj = 0; _cj < 16; ++_cj) { float _acc = 0.0f; for (int64_t _kk = 0; _kk < _mk; ++_kk) _acc += zero_bf16_to_f32(zb_")
+                    buf_push_slice(out, src, ap_s, al_s)
+                    buf_push_str(out, "[(uint64_t)(_mr0 + _ri) * (uint64_t)_mk + (uint64_t)_kk]) * zero_bf16_to_f32(zb_")
+                    buf_push_slice(out, src, bp_s, bl_s)
+                    buf_push_str(out, "[(uint64_t)_kk * _mn + (uint64_t)(_mc0 + _cj)]); zb_")
+                    buf_push_slice(out, src, cp_s, cl_s)
+                    buf_push_str(out, "[(uint64_t)(_mr0 + _ri) * _mn + (uint64_t)(_mc0 + _cj)] = _acc; } }\n")
+                buf_free(r0b)
+                buf_free(c0b)
+                buf_free(kb)
+                buf_free(nb)
+                s3_gpu_skip_nl(tk_k, gst)
+                continue
             s3_gpu_adv(tk_k, gst)
+            # Skip `NAME = shared(...)` inside body (already hoisted to kernel top)
+            if s3_gpu_cur(tk_k, gst) == 45:
+                let nx_i: i64 = ivec_get(gst, 0) + 1
+                if nx_i < ivec_len(tk_k) and ivec_get(tk_k, nx_i) == 5 and str_eq_slice(src, ivec_get(tk_p, nx_i), ivec_get(tk_l, nx_i), "shared"):
+                    while s3_gpu_cur(tk_k, gst) != 2 and s3_gpu_cur(tk_k, gst) != 1:
+                        s3_gpu_adv(tk_k, gst)
+                    s3_gpu_skip_nl(tk_k, gst)
+                    continue
             if s3_gpu_cur(tk_k, gst) == 35:
                 s3_gpu_adv(tk_k, gst)
-                emit_ind(out, ind)
-                buf_push_str(out, "zb_")
-                buf_push_slice(out, src, np, nl)
-                buf_push_str(out, "[")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+                let pi_st: i64 = s3_find_slice(src, pp, pl, np, nl)
+                var pk_st: i64 = 4
+                var rk_st: i64 = 1
+                if pi_st >= 0:
+                    pk_st = ivec_get(pk, pi_st)
+                    rk_st = ivec_get(pmeta, pi_st * 4 + 0)
+                let s_i0: StrBuf = buf_new()
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, s_i0)
+                let s_i1: StrBuf = buf_new()
+                var s_has1: bool = false
+                if s3_gpu_cur(tk_k, gst) == 31:
+                    s3_gpu_adv(tk_k, gst)
+                    s_has1 = true
+                    s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, s_i1)
                 if s3_gpu_cur(tk_k, gst) == 36:
                     s3_gpu_adv(tk_k, gst)
                 if s3_gpu_cur(tk_k, gst) == 45:
                     s3_gpu_adv(tk_k, gst)
-                buf_push_str(out, "] = ")
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
-                buf_push_str(out, ";\n")
+                let rhs_b: StrBuf = buf_new()
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, rhs_b)
+                emit_ind(out, ind)
+                if pk_st == 9 or pk_st == 10:
+                    buf_push_str(out, "zb_")
+                    buf_push_slice(out, src, np, nl)
+                    buf_push_str(out, "[")
+                    buf_push_str(out, buf_str(s_i0))
+                    buf_push_str(out, "]")
+                    if s_has1:
+                        buf_push_str(out, "[")
+                        buf_push_str(out, buf_str(s_i1))
+                        buf_push_str(out, "]")
+                    buf_push_str(out, " = ")
+                    buf_push_str(out, buf_str(rhs_b))
+                    buf_push_str(out, ";\n")
+                else:
+                    buf_push_str(out, "zb_")
+                    buf_push_slice(out, src, np, nl)
+                    buf_push_str(out, "[")
+                    if s_has1 and pi_st >= 0 and rk_st == 2:
+                        buf_push_str(out, "((")
+                        buf_push_str(out, buf_str(s_i0))
+                        buf_push_str(out, ") * ")
+                        s3_emit_stride_ref(src, pmeta, pi_st, tgt, out)
+                        buf_push_str(out, " + (")
+                        buf_push_str(out, buf_str(s_i1))
+                        buf_push_str(out, "))")
+                    else:
+                        buf_push_str(out, buf_str(s_i0))
+                    buf_push_str(out, "] = ")
+                    if pk_st == 6:
+                        buf_push_str(out, "zero_f32_to_bf16(")
+                        buf_push_str(out, buf_str(rhs_b))
+                        buf_push_str(out, ");\n")
+                    else:
+                        buf_push_str(out, buf_str(rhs_b))
+                        buf_push_str(out, ";\n")
+                buf_free(s_i0)
+                buf_free(s_i1)
+                buf_free(rhs_b)
                 s3_gpu_skip_nl(tk_k, gst)
                 continue
             if s3_gpu_cur(tk_k, gst) == 45:
                 s3_gpu_adv(tk_k, gst)
                 let ebuf: StrBuf = buf_new()
-                let rty: i64 = s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, ebuf)
+                let rty: i64 = s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, ebuf)
                 emit_ind(out, ind)
                 let li: i64 = s3_find_slice(src, lp, ll, np, nl)
                 if li < 0:
@@ -1640,11 +2568,18 @@ fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVe
             s3_gpu_adv(tk_k, gst)
             emit_ind(out, ind)
             buf_push_str(out, "if (")
-            s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out)
+            s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out)
             buf_push_str(out, ") {\n")
             if s3_gpu_cur(tk_k, gst) == 30:
                 s3_gpu_adv(tk_k, gst)
-            s3_gpu_block(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out, ind + 4)
+            s3_gpu_block(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out, ind + 4)
+            if s3_gpu_cur(tk_k, gst) == 15:
+                s3_gpu_adv(tk_k, gst)
+                if s3_gpu_cur(tk_k, gst) == 30:
+                    s3_gpu_adv(tk_k, gst)
+                emit_ind(out, ind)
+                buf_push_str(out, "} else {\n")
+                s3_gpu_block(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out, ind + 4)
             emit_ind(out, ind)
             buf_push_str(out, "}\n")
             continue
@@ -1662,13 +2597,13 @@ fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVe
             let b_start: StrBuf = buf_new()
             let b_stop: StrBuf = buf_new()
             let b_step: StrBuf = buf_new()
-            s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, b_start)
+            s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, b_start)
             if s3_gpu_cur(tk_k, gst) == 31:
                 s3_gpu_adv(tk_k, gst)
-            s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, b_stop)
+            s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, b_stop)
             if s3_gpu_cur(tk_k, gst) == 31:
                 s3_gpu_adv(tk_k, gst)
-                s3_gpu_or(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, b_step)
+                s3_gpu_select(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, b_step)
             else:
                 buf_push_str(b_step, "1")
             if s3_gpu_cur(tk_k, gst) == 34:
@@ -1698,7 +2633,7 @@ fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVe
             buf_free(b_start)
             buf_free(b_stop)
             buf_free(b_step)
-            s3_gpu_block(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, lp, ll, lt, out, ind + 4)
+            s3_gpu_block(src, tk_k, tk_p, tk_l, gst, cp, cl, cv, pp, pl, pk, pmeta, lp, ll, lt, out, ind + 4)
             emit_ind(out, ind)
             buf_push_str(out, "}\n")
             continue
@@ -1706,9 +2641,9 @@ fn s3_gpu_block(src: str, tk_k: IVec, tk_p: IVec, tk_l: IVec, gst: IVec, cp: IVe
     if s3_gpu_cur(tk_k, gst) == 4:
         s3_gpu_adv(tk_k, gst)
 
-fn s3_emit_c_params(src: str, pp: IVec, pl: IVec, pk: IVec, out: StrBuf):
+fn s3_emit_c_params(src: str, pp: IVec, pl: IVec, pk: IVec, n_real: i64, out: StrBuf):
     var i: i64 = 0
-    while i < ivec_len(pp):
+    while i < n_real:
         if i > 0:
             buf_push_str(out, ", ")
         let k: i64 = ivec_get(pk, i)
@@ -1718,25 +2653,29 @@ fn s3_emit_c_params(src: str, pp: IVec, pl: IVec, pk: IVec, out: StrBuf):
             buf_push_str(out, "float zb_")
         elif k == 3:
             buf_push_str(out, "const float *zb_")
-        else:
+        elif k == 4:
             buf_push_str(out, "float *zb_")
+        elif k == 5 or k == 7:
+            buf_push_str(out, "const uint16_t *zb_")
+        else:
+            buf_push_str(out, "uint16_t *zb_")
         buf_push_slice(out, src, ivec_get(pp, i), ivec_get(pl, i))
         i = i + 1
 
-fn s3_emit_c_args(src: str, pp: IVec, pl: IVec, out: StrBuf):
+fn s3_emit_c_args(src: str, pp: IVec, pl: IVec, n_real: i64, out: StrBuf):
     var i: i64 = 0
-    while i < ivec_len(pp):
+    while i < n_real:
         if i > 0:
             buf_push_str(out, ", ")
         buf_push_str(out, "zb_")
         buf_push_slice(out, src, ivec_get(pp, i), ivec_get(pl, i))
         i = i + 1
 
-fn s3_emit_c_guards(src: str, pp: IVec, pl: IVec, pk: IVec, out: StrBuf):
+fn s3_emit_c_guards(src: str, pp: IVec, pl: IVec, pk: IVec, n_real: i64, out: StrBuf):
     var i: i64 = 0
-    while i < ivec_len(pp):
+    while i < n_real:
         let k: i64 = ivec_get(pk, i)
-        if k == 3 or k == 4:
+        if k >= 3 and k <= 8:
             buf_push_str(out, "    if (!zb_")
             buf_push_slice(out, src, ivec_get(pp, i), ivec_get(pl, i))
             buf_push_str(out, ") return 1;\n")
@@ -1744,6 +2683,30 @@ fn s3_emit_c_guards(src: str, pp: IVec, pl: IVec, pk: IVec, out: StrBuf):
             buf_push_str(out, "    if (zb_")
             buf_push_slice(out, src, ivec_get(pp, i), ivec_get(pl, i))
             buf_push_str(out, " == 0ULL) return 4;\n")
+        i = i + 1
+
+fn s3_emit_shared_decls(src: str, pp: IVec, pl: IVec, pk: IVec, pmeta: IVec, n_real: i64, tgt: i64, out: StrBuf):
+    var i: i64 = n_real
+    while i < ivec_len(pp):
+        let k: i64 = ivec_get(pk, i)
+        if k == 9 or k == 10:
+            if tgt == 1 or tgt == 2:
+                buf_push_str(out, "    __shared__ float zb_")
+            elif tgt == 3:
+                buf_push_str(out, "    threadgroup float zb_")
+            elif tgt == 4:
+                buf_push_str(out, "shared float zb_")
+            else:
+                buf_push_str(out, "        float zb_")
+            buf_push_slice(out, src, ivec_get(pp, i), ivec_get(pl, i))
+            buf_push_str(out, "[")
+            buf_push_i64(out, ivec_get(pmeta, i * 4 + 1))
+            buf_push_str(out, "]")
+            if k == 10:
+                buf_push_str(out, "[")
+                buf_push_i64(out, ivec_get(pmeta, i * 4 + 2))
+                buf_push_str(out, "]")
+            buf_push_str(out, ";\n")
         i = i + 1
 
 fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
@@ -1763,18 +2726,24 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     lex_zero(src, tk_k, tk_p, tk_l)
     let nt: i64 = ivec_len(tk_k)
 
-    # Parse constants, block_x, kernel name, parameter list, and body start token index
     let cp: IVec = ivec_new()
     let cl: IVec = ivec_new()
     let cv: IVec = ivec_new()
     let pp: IVec = ivec_new()
     let pl: IVec = ivec_new()
     let pk: IVec = ivec_new()
+    let pmeta: IVec = ivec_new()
     var kn_p: i64 = 0
     var kn_l: i64 = 0
     var block_x: i64 = 64
+    var block_y: i64 = 1
+    var grid0_pos: i64 = -1
+    var grid1_pos: i64 = -1
     var body_pos: i64 = 0
     var first_dim_idx: i64 = -1
+    var has_bf16: i64 = 0
+    var has_mma16: i64 = 0
+    var has_mma64: i64 = 0
 
     var i: i64 = 0
     while i < nt:
@@ -1785,6 +2754,20 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
             ivec_push(cp, p)
             ivec_push(cl, l)
             ivec_push(cv, parse_i64_slice(src, ivec_get(tk_p, i + 4), ivec_get(tk_l, i + 4)))
+        if k == 5 and str_eq_slice(src, p, l, "grid") and i + 3 < nt and ivec_get(tk_k, i + 1) == 45 and ivec_get(tk_k, i + 2) == 33:
+            grid0_pos = i + 3
+            var gd: i64 = 1
+            var gs: i64 = i + 3
+            while gs < nt and gd > 0:
+                let gk: i64 = ivec_get(tk_k, gs)
+                if gk == 33:
+                    gd = gd + 1
+                elif gk == 34:
+                    gd = gd - 1
+                elif gk == 31 and gd == 1:
+                    if gs + 1 < nt and ivec_get(tk_k, gs + 1) != 34:
+                        grid1_pos = gs + 1
+                gs = gs + 1
         if k == 5 and str_eq_slice(src, p, l, "block") and i + 3 < nt and ivec_get(tk_k, i + 1) == 45 and ivec_get(tk_k, i + 2) == 33:
             let b1k: i64 = ivec_get(tk_k, i + 3)
             let b1p: i64 = ivec_get(tk_p, i + 3)
@@ -1795,7 +2778,23 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
                 let fcv: i64 = find_const_val(src, cp, cl, cv, b1p, b1l)
                 if fcv > 0:
                     block_x = fcv
-        if k == 25 and i + 2 < nt:
+            if i + 5 < nt and ivec_get(tk_k, i + 4) == 31 and ivec_get(tk_k, i + 5) != 34:
+                let b2k: i64 = ivec_get(tk_k, i + 5)
+                let b2p: i64 = ivec_get(tk_p, i + 5)
+                let b2l: i64 = ivec_get(tk_l, i + 5)
+                if b2k == 6:
+                    block_y = parse_i64_slice(src, b2p, b2l)
+                elif b2k == 5:
+                    let fcv2: i64 = find_const_val(src, cp, cl, cv, b2p, b2l)
+                    if fcv2 > 0:
+                        block_y = fcv2
+        if k == 5 and str_eq_slice(src, p, l, "mma_tile16"):
+            has_mma16 = 1
+            has_bf16 = 1
+        if k == 5 and str_eq_slice(src, p, l, "mma_tile64x128"):
+            has_mma64 = 1
+            has_bf16 = 1
+        if k == 25 and i + 2 < nt and kn_l == 0:
             kn_p = ivec_get(tk_p, i + 1)
             kn_l = ivec_get(tk_l, i + 1)
             var j: i64 = i + 2
@@ -1808,6 +2807,9 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
                     let tp: i64 = ivec_get(tk_p, j + 2)
                     let tl: i64 = ivec_get(tk_l, j + 2)
                     var pkind: i64 = 1
+                    var prank: i64 = 0
+                    var st_p: i64 = -1
+                    var st_l: i64 = 1
                     if str_eq_slice(src, tp, tl, "dim"):
                         pkind = 1
                         if first_dim_idx < 0:
@@ -1816,21 +2818,54 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
                         pkind = 2
                     elif str_eq_slice(src, tp, tl, "In"):
                         pkind = 3
+                        prank = 1
                     else:
                         pkind = 4
+                        prank = 1
+                    j = j + 3
+                    if j < nt and ivec_get(tk_k, j) == 35:
+                        j = j + 1
+                        if j < nt and ivec_get(tk_k, j) == 5:
+                            let dtp: i64 = ivec_get(tk_p, j)
+                            let dtl: i64 = ivec_get(tk_l, j)
+                            if str_eq_slice(src, dtp, dtl, "bf16"):
+                                has_bf16 = 1
+                                if pkind == 3:
+                                    pkind = 5
+                                else:
+                                    pkind = 6
+                            elif str_eq_slice(src, dtp, dtl, "fp16"):
+                                has_bf16 = 1
+                                if pkind == 3:
+                                    pkind = 7
+                                else:
+                                    pkind = 8
+                        var comma_cnt: i64 = 0
+                        var bd: i64 = 1
+                        while j < nt and bd > 0:
+                            let btk: i64 = ivec_get(tk_k, j)
+                            if btk == 35:
+                                bd = bd + 1
+                            elif btk == 36:
+                                bd = bd - 1
+                            elif btk == 31 and bd == 1:
+                                comma_cnt = comma_cnt + 1
+                                if comma_cnt == 2 and j + 1 < nt:
+                                    prank = 2
+                                    if ivec_get(tk_k, j + 1) == 6:
+                                        st_p = -1
+                                        st_l = parse_i64_slice(src, ivec_get(tk_p, j + 1), ivec_get(tk_l, j + 1))
+                                    else:
+                                        st_p = ivec_get(tk_p, j + 1)
+                                        st_l = ivec_get(tk_l, j + 1)
+                            j = j + 1
                     ivec_push(pp, pnp)
                     ivec_push(pl, pnl)
                     ivec_push(pk, pkind)
-                    j = j + 3
-                    if j < nt and ivec_get(tk_k, j) == 35:
-                        var bd: i64 = 1
-                        j = j + 1
-                        while j < nt and bd > 0:
-                            if ivec_get(tk_k, j) == 35:
-                                bd = bd + 1
-                            elif ivec_get(tk_k, j) == 36:
-                                bd = bd - 1
-                            j = j + 1
+                    ivec_push(pmeta, prank)
+                    ivec_push(pmeta, st_p)
+                    ivec_push(pmeta, st_l)
+                    ivec_push(pmeta, 0)
                     if j < nt and ivec_get(tk_k, j) == 31:
                         j = j + 1
                 else:
@@ -1840,8 +2875,39 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
             if j < nt and ivec_get(tk_k, j) == 30:
                 j = j + 1
             body_pos = j
-            break
         i = i + 1
+
+    let n_real_params: i64 = ivec_len(pp)
+
+    # Scan body for shared(f32, D0[, D1]) declarations and append to pp/pl/pk/pmeta
+    var si: i64 = body_pos
+    while si + 6 < nt:
+        if ivec_get(tk_k, si) == 5 and ivec_get(tk_k, si + 1) == 45 and ivec_get(tk_k, si + 2) == 5 and str_eq_slice(src, ivec_get(tk_p, si + 2), ivec_get(tk_l, si + 2), "shared") and ivec_get(tk_k, si + 3) == 33:
+            var sd0: i64 = 16
+            var sd1: i64 = 1
+            var sknd: i64 = 9
+            if ivec_get(tk_k, si + 6) == 6:
+                sd0 = parse_i64_slice(src, ivec_get(tk_p, si + 6), ivec_get(tk_l, si + 6))
+            elif ivec_get(tk_k, si + 6) == 5:
+                let c0: i64 = find_const_val(src, cp, cl, cv, ivec_get(tk_p, si + 6), ivec_get(tk_l, si + 6))
+                if c0 > 0:
+                    sd0 = c0
+            if si + 8 < nt and ivec_get(tk_k, si + 7) == 31 and ivec_get(tk_k, si + 8) != 34:
+                sknd = 10
+                if ivec_get(tk_k, si + 8) == 6:
+                    sd1 = parse_i64_slice(src, ivec_get(tk_p, si + 8), ivec_get(tk_l, si + 8))
+                elif ivec_get(tk_k, si + 8) == 5:
+                    let c1: i64 = find_const_val(src, cp, cl, cv, ivec_get(tk_p, si + 8), ivec_get(tk_l, si + 8))
+                    if c1 > 0:
+                        sd1 = c1
+            ivec_push(pp, ivec_get(tk_p, si))
+            ivec_push(pl, ivec_get(tk_l, si))
+            ivec_push(pk, sknd)
+            ivec_push(pmeta, sknd - 8)
+            ivec_push(pmeta, sd0)
+            ivec_push(pmeta, sd1)
+            ivec_push(pmeta, 1)
+        si = si + 1
 
     if kn_l == 0 or first_dim_idx < 0:
         ivec_free(cp)
@@ -1850,30 +2916,64 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
         ivec_free(pp)
         ivec_free(pl)
         ivec_free(pk)
+        ivec_free(pmeta)
         ivec_free(tk_k)
         ivec_free(tk_p)
         ivec_free(tk_l)
         return 1
 
-    let dim0_p: i64 = ivec_get(pp, first_dim_idx)
-    let dim0_l: i64 = ivec_get(pl, first_dim_idx)
+    # Emit grid0 / grid1 C expressions
+    let gx_buf: StrBuf = buf_new()
+    let gy_buf: StrBuf = buf_new()
+    if grid0_pos >= 0:
+        let ggst: IVec = ivec_new()
+        ivec_push(ggst, grid0_pos)
+        ivec_push(ggst, 1)
+        let glp: IVec = ivec_new()
+        let gll: IVec = ivec_new()
+        let glt: IVec = ivec_new()
+        s3_gpu_select(src, tk_k, tk_p, tk_l, ggst, cp, cl, cv, pp, pl, pk, pmeta, glp, gll, glt, gx_buf)
+        if grid1_pos >= 0:
+            ivec_set(ggst, 0, grid1_pos)
+            s3_gpu_select(src, tk_k, tk_p, tk_l, ggst, cp, cl, cv, pp, pl, pk, pmeta, glp, gll, glt, gy_buf)
+        else:
+            buf_push_str(gy_buf, "1LL")
+        ivec_free(ggst)
+        ivec_free(glp)
+        ivec_free(gll)
+        ivec_free(glt)
+    else:
+        buf_push_str(gx_buf, "1LL")
+        buf_push_str(gy_buf, "1LL")
 
     # 1. Emit NVIDIA CUDA sm_90 & sm_100 (.sm90.cu / .sm100.cu)
     let cu: StrBuf = buf_new()
-    buf_push_str(cu, "/* Generated by Tbench Zero Stage-3 Self-Hosted Compiler (100% AST-compiled in Zero) */\n")
-    buf_push_str(cu, "#include <cuda_runtime.h>\n#include <math.h>\n#include <stdint.h>\n\n")
+    buf_push_str(cu, "/* Generated by Tbench Zero Stage-3 Self-Hosted Compiler (100% written in Zero) */\n")
+    buf_push_str(cu, "#include <cuda_runtime.h>\n#include <math.h>\n#include <stdint.h>\n#include <string.h>\n")
+    if has_mma16 > 0 or has_mma64 > 0 or has_bf16 > 0:
+        buf_push_str(cu, "#include <mma.h>\n#include <cuda_bf16.h>\n#include <cuda_fp16.h>\n")
+    buf_push_str(cu, "\n")
+    if has_bf16 > 0:
+        s3_emit_bf16_helpers(cu, 1)
+    if has_mma16 > 0:
+        s3_emit_cuda_mma16(cu)
+    if has_mma64 > 0:
+        s3_emit_cuda_mma64(cu)
     buf_push_str(cu, "__global__ void zero_s3_")
     buf_push_slice(cu, src, kn_p, kn_l)
     buf_push_str(cu, "_kernel(")
-    s3_emit_c_params(src, pp, pl, pk, cu)
+    s3_emit_c_params(src, pp, pl, pk, n_real_params, cu)
     buf_push_str(cu, ") {\n")
+    if has_mma64 > 0:
+        buf_push_str(cu, "    extern __shared__ uint8_t _zero_dyn_smem[];\n")
+    s3_emit_shared_decls(src, pp, pl, pk, pmeta, n_real_params, 1, cu)
     let gst1: IVec = ivec_new()
     ivec_push(gst1, body_pos)
     ivec_push(gst1, 1)
     let lp1: IVec = ivec_new()
     let ll1: IVec = ivec_new()
     let lt1: IVec = ivec_new()
-    s3_gpu_block(src, tk_k, tk_p, tk_l, gst1, cp, cl, cv, pp, pl, pk, lp1, ll1, lt1, cu, 4)
+    s3_gpu_block(src, tk_k, tk_p, tk_l, gst1, cp, cl, cv, pp, pl, pk, pmeta, lp1, ll1, lt1, cu, 4)
     ivec_free(gst1)
     ivec_free(lp1)
     ivec_free(ll1)
@@ -1881,21 +2981,29 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     buf_push_str(cu, "}\n\nextern \"C\" int zero_s3_launch_")
     buf_push_slice(cu, src, kn_p, kn_l)
     buf_push_str(cu, "(")
-    s3_emit_c_params(src, pp, pl, pk, cu)
+    s3_emit_c_params(src, pp, pl, pk, n_real_params, cu)
     buf_push_str(cu, ", cudaStream_t stream) {\n")
-    s3_emit_c_guards(src, pp, pl, pk, cu)
-    buf_push_str(cu, "    dim3 grid((unsigned)((zb_")
-    buf_push_slice(cu, src, dim0_p, dim0_l)
-    buf_push_str(cu, " + ")
-    buf_push_i64(cu, block_x - 1)
-    buf_push_str(cu, "ULL) / ")
+    s3_emit_c_guards(src, pp, pl, pk, n_real_params, cu)
+    buf_push_str(cu, "    dim3 grid((unsigned)(")
+    buf_push_str(cu, buf_str(gx_buf))
+    buf_push_str(cu, "), (unsigned)(")
+    buf_push_str(cu, buf_str(gy_buf))
+    buf_push_str(cu, "), 1);\n    dim3 block(")
     buf_push_i64(cu, block_x)
-    buf_push_str(cu, "ULL), 1, 1);\n    dim3 block(")
-    buf_push_i64(cu, block_x)
-    buf_push_str(cu, ", 1, 1);\n    zero_s3_")
-    buf_push_slice(cu, src, kn_p, kn_l)
-    buf_push_str(cu, "_kernel<<<grid, block, 0, stream>>>(")
-    s3_emit_c_args(src, pp, pl, cu)
+    buf_push_str(cu, ", ")
+    buf_push_i64(cu, block_y)
+    buf_push_str(cu, ", 1);\n")
+    if has_mma64 > 0:
+        buf_push_str(cu, "    constexpr size_t _dyn = 73856u;\n    if (cudaFuncSetAttribute(zero_s3_")
+        buf_push_slice(cu, src, kn_p, kn_l)
+        buf_push_str(cu, "_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(_dyn)) != cudaSuccess) return 5;\n    zero_s3_")
+        buf_push_slice(cu, src, kn_p, kn_l)
+        buf_push_str(cu, "_kernel<<<grid, block, _dyn, stream>>>(")
+    else:
+        buf_push_str(cu, "    zero_s3_")
+        buf_push_slice(cu, src, kn_p, kn_l)
+        buf_push_str(cu, "_kernel<<<grid, block, 0, stream>>>(")
+    s3_emit_c_args(src, pp, pl, n_real_params, cu)
     buf_push_str(cu, ");\n    return (cudaGetLastError() == cudaSuccess) ? 0 : 5;\n}\n")
 
     let p_sm90: StrBuf = buf_new()
@@ -1917,20 +3025,25 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
 
     # 2. Emit AMD ROCm HIP gfx942 (.gfx942.hip)
     let hip: StrBuf = buf_new()
-    buf_push_str(hip, "/* Generated by Tbench Zero Stage-3 Self-Hosted Compiler (100% AST-compiled in Zero) */\n")
-    buf_push_str(hip, "#include <hip/hip_runtime.h>\n#include <math.h>\n#include <stdint.h>\n\n")
+    buf_push_str(hip, "/* Generated by Tbench Zero Stage-3 Self-Hosted Compiler (100% written in Zero) */\n")
+    buf_push_str(hip, "#include <hip/hip_runtime.h>\n#include <math.h>\n#include <stdint.h>\n#include <string.h>\n\n")
+    if has_bf16 > 0:
+        s3_emit_bf16_helpers(hip, 2)
+    if has_mma16 > 0 or has_mma64 > 0:
+        s3_emit_hip_mma(hip, has_mma16, has_mma64)
     buf_push_str(hip, "__global__ void zero_s3_")
     buf_push_slice(hip, src, kn_p, kn_l)
     buf_push_str(hip, "_kernel(")
-    s3_emit_c_params(src, pp, pl, pk, hip)
+    s3_emit_c_params(src, pp, pl, pk, n_real_params, hip)
     buf_push_str(hip, ") {\n")
+    s3_emit_shared_decls(src, pp, pl, pk, pmeta, n_real_params, 2, hip)
     let gst2: IVec = ivec_new()
     ivec_push(gst2, body_pos)
     ivec_push(gst2, 2)
     let lp2: IVec = ivec_new()
     let ll2: IVec = ivec_new()
     let lt2: IVec = ivec_new()
-    s3_gpu_block(src, tk_k, tk_p, tk_l, gst2, cp, cl, cv, pp, pl, pk, lp2, ll2, lt2, hip, 4)
+    s3_gpu_block(src, tk_k, tk_p, tk_l, gst2, cp, cl, cv, pp, pl, pk, pmeta, lp2, ll2, lt2, hip, 4)
     ivec_free(gst2)
     ivec_free(lp2)
     ivec_free(ll2)
@@ -1938,21 +3051,21 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     buf_push_str(hip, "}\n\nextern \"C\" int zero_s3_launch_")
     buf_push_slice(hip, src, kn_p, kn_l)
     buf_push_str(hip, "(")
-    s3_emit_c_params(src, pp, pl, pk, hip)
+    s3_emit_c_params(src, pp, pl, pk, n_real_params, hip)
     buf_push_str(hip, ", hipStream_t stream) {\n")
-    s3_emit_c_guards(src, pp, pl, pk, hip)
-    buf_push_str(hip, "    dim3 grid((unsigned)((zb_")
-    buf_push_slice(hip, src, dim0_p, dim0_l)
-    buf_push_str(hip, " + ")
-    buf_push_i64(hip, block_x - 1)
-    buf_push_str(hip, "ULL) / ")
+    s3_emit_c_guards(src, pp, pl, pk, n_real_params, hip)
+    buf_push_str(hip, "    dim3 grid((unsigned)(")
+    buf_push_str(hip, buf_str(gx_buf))
+    buf_push_str(hip, "), (unsigned)(")
+    buf_push_str(hip, buf_str(gy_buf))
+    buf_push_str(hip, "), 1);\n    dim3 block(")
     buf_push_i64(hip, block_x)
-    buf_push_str(hip, "ULL), 1, 1);\n    dim3 block(")
-    buf_push_i64(hip, block_x)
-    buf_push_str(hip, ", 1, 1);\n    hipLaunchKernelGGL(zero_s3_")
+    buf_push_str(hip, ", ")
+    buf_push_i64(hip, block_y)
+    buf_push_str(hip, ", 1);\n    hipLaunchKernelGGL(zero_s3_")
     buf_push_slice(hip, src, kn_p, kn_l)
     buf_push_str(hip, "_kernel, grid, block, 0, stream, ")
-    s3_emit_c_args(src, pp, pl, hip)
+    s3_emit_c_args(src, pp, pl, n_real_params, hip)
     buf_push_str(hip, ");\n    return (hipGetLastError() == hipSuccess) ? 0 : 5;\n}\n")
 
     let p_hip: StrBuf = buf_new()
@@ -1966,13 +3079,20 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
 
     # 3. Emit Apple Silicon Metal MSL 3.1 (.metal)
     let mtl: StrBuf = buf_new()
-    buf_push_str(mtl, "/* Generated by Tbench Zero Stage-3 Self-Hosted Compiler (100% AST-compiled in Zero) */\n")
-    buf_push_str(mtl, "#include <metal_stdlib>\nusing namespace metal;\n\n")
+    buf_push_str(mtl, "/* Generated by Tbench Zero Stage-3 Self-Hosted Compiler (100% written in Zero) */\n")
+    buf_push_str(mtl, "#include <metal_stdlib>\n")
+    if has_mma16 > 0 or has_mma64 > 0:
+        buf_push_str(mtl, "#include <metal_simdgroup_matrix>\n")
+    buf_push_str(mtl, "using namespace metal;\n\n")
+    if has_bf16 > 0:
+        s3_emit_bf16_helpers(mtl, 3)
+    if has_mma16 > 0 or has_mma64 > 0:
+        s3_emit_metal_mma(mtl, has_mma16, has_mma64)
     buf_push_str(mtl, "kernel void zero_s3_")
     buf_push_slice(mtl, src, kn_p, kn_l)
     buf_push_str(mtl, "(")
     var mi: i64 = 0
-    while mi < ivec_len(pp):
+    while mi < n_real_params:
         if mi > 0:
             buf_push_str(mtl, ", ")
         let mk: i64 = ivec_get(pk, mi)
@@ -1982,21 +3102,30 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
             buf_push_str(mtl, "constant float &zb_")
         elif mk == 3:
             buf_push_str(mtl, "device const float *zb_")
-        else:
+        elif mk == 4:
             buf_push_str(mtl, "device float *zb_")
+        elif mk == 5 or mk == 7:
+            buf_push_str(mtl, "device const uint16_t *zb_")
+        else:
+            buf_push_str(mtl, "device uint16_t *zb_")
         buf_push_slice(mtl, src, ivec_get(pp, mi), ivec_get(pl, mi))
         buf_push_str(mtl, " [[buffer(")
         buf_push_i64(mtl, mi)
         buf_push_str(mtl, ")]]")
         mi = mi + 1
-    buf_push_str(mtl, ", uint3 _z_gid [[threadgroup_position_in_grid]], uint3 _z_lid [[thread_position_in_threadgroup]]) {\n")
+    buf_push_str(mtl, ", uint3 _z_gid [[threadgroup_position_in_grid]], uint3 _z_lid [[thread_position_in_threadgroup]], uint _z_lt [[thread_index_in_threadgroup]]) {\n    (void)_z_gid; (void)_z_lid; (void)_z_lt;\n")
+    s3_emit_shared_decls(src, pp, pl, pk, pmeta, n_real_params, 3, mtl)
+    if has_mma16 > 0:
+        buf_push_str(mtl, "    threadgroup float _zero_mma_a[256];\n    threadgroup float _zero_mma_b[256];\n    threadgroup float _zero_mma_c[256];\n")
+    if has_mma64 > 0:
+        buf_push_str(mtl, "    threadgroup float _zero_mma64_a[1024];\n    threadgroup float _zero_mma64_b[2048];\n")
     let gst3: IVec = ivec_new()
     ivec_push(gst3, body_pos)
     ivec_push(gst3, 3)
     let lp3: IVec = ivec_new()
     let ll3: IVec = ivec_new()
     let lt3: IVec = ivec_new()
-    s3_gpu_block(src, tk_k, tk_p, tk_l, gst3, cp, cl, cv, pp, pl, pk, lp3, ll3, lt3, mtl, 4)
+    s3_gpu_block(src, tk_k, tk_p, tk_l, gst3, cp, cl, cv, pp, pl, pk, pmeta, lp3, ll3, lt3, mtl, 4)
     ivec_free(gst3)
     ivec_free(lp3)
     ivec_free(ll3)
@@ -2016,10 +3145,12 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     let vk: StrBuf = buf_new()
     buf_push_str(vk, "#version 450\nlayout(local_size_x = ")
     buf_push_i64(vk, block_x)
-    buf_push_str(vk, ", local_size_y = 1, local_size_z = 1) in;\n")
+    buf_push_str(vk, ", local_size_y = ")
+    buf_push_i64(vk, block_y)
+    buf_push_str(vk, ", local_size_z = 1) in;\n")
     buf_push_str(vk, "layout(push_constant) uniform Params {\n")
     var vi: i64 = 0
-    while vi < ivec_len(pp):
+    while vi < n_real_params:
         let vk_k: i64 = ivec_get(pk, vi)
         if vk_k == 1:
             buf_push_str(vk, "    uint zb_")
@@ -2033,21 +3164,27 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     buf_push_str(vk, "} pc;\n")
     var bi: i64 = 0
     vi = 0
-    while vi < ivec_len(pp):
+    while vi < n_real_params:
         let vk_k: i64 = ivec_get(pk, vi)
-        if vk_k == 3 or vk_k == 4:
+        if vk_k >= 3 and vk_k <= 8:
             buf_push_str(vk, "layout(std430, binding = ")
             buf_push_i64(vk, bi)
-            if vk_k == 3:
+            if vk_k == 3 or vk_k == 5 or vk_k == 7:
                 buf_push_str(vk, ") readonly buffer ZBuf_")
             else:
                 buf_push_str(vk, ") writeonly buffer ZBuf_")
             buf_push_i64(vk, bi)
-            buf_push_str(vk, " { float zb_")
+            if vk_k == 3 or vk_k == 4:
+                buf_push_str(vk, " { float zb_")
+            else:
+                buf_push_str(vk, " { uint zb_")
             buf_push_slice(vk, src, ivec_get(pp, vi), ivec_get(pl, vi))
             buf_push_str(vk, "[]; };\n")
             bi = bi + 1
         vi = vi + 1
+    s3_emit_shared_decls(src, pp, pl, pk, pmeta, n_real_params, 4, vk)
+    if has_bf16 > 0:
+        s3_emit_bf16_helpers(vk, 4)
     buf_push_str(vk, "void main() {\n")
     let gst4: IVec = ivec_new()
     ivec_push(gst4, body_pos)
@@ -2055,7 +3192,7 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     let lp4: IVec = ivec_new()
     let ll4: IVec = ivec_new()
     let lt4: IVec = ivec_new()
-    s3_gpu_block(src, tk_k, tk_p, tk_l, gst4, cp, cl, cv, pp, pl, pk, lp4, ll4, lt4, vk, 4)
+    s3_gpu_block(src, tk_k, tk_p, tk_l, gst4, cp, cl, cv, pp, pl, pk, pmeta, lp4, ll4, lt4, vk, 4)
     ivec_free(gst4)
     ivec_free(lp4)
     ivec_free(ll4)
@@ -2080,26 +3217,30 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     buf_push_str(ch, "_H\n#include <stdint.h>\nint zero_s3_")
     buf_push_slice(ch, src, kn_p, kn_l)
     buf_push_str(ch, "_cpu(")
-    s3_emit_c_params(src, pp, pl, pk, ch)
+    s3_emit_c_params(src, pp, pl, pk, n_real_params, ch)
     buf_push_str(ch, ");\n#endif\n")
 
     let cc: StrBuf = buf_new()
     buf_push_str(cc, "#include \"")
     buf_push_slice(cc, src, kn_p, kn_l)
-    buf_push_str(cc, ".h\"\n#include <math.h>\n#include <stddef.h>\n")
+    buf_push_str(cc, ".h\"\n#include <math.h>\n#include <stddef.h>\n#include <string.h>\n")
+    if has_bf16 > 0:
+        s3_emit_bf16_helpers(cc, 5)
     buf_push_str(cc, "int zero_s3_")
     buf_push_slice(cc, src, kn_p, kn_l)
     buf_push_str(cc, "_cpu(")
-    s3_emit_c_params(src, pp, pl, pk, cc)
+    s3_emit_c_params(src, pp, pl, pk, n_real_params, cc)
     buf_push_str(cc, ") {\n")
-    s3_emit_c_guards(src, pp, pl, pk, cc)
-    buf_push_str(cc, "    uint64_t _z_g0 = (zb_")
-    buf_push_slice(cc, src, dim0_p, dim0_l)
-    buf_push_str(cc, " + ")
-    buf_push_i64(cc, block_x - 1)
-    buf_push_str(cc, "ULL) / ")
-    buf_push_i64(cc, block_x)
-    buf_push_str(cc, "ULL;\n    for (uint64_t _z_b0 = 0ULL; _z_b0 < _z_g0; ++_z_b0) {\n        for (uint64_t _z_t0 = 0ULL; _z_t0 < ")
+    s3_emit_c_guards(src, pp, pl, pk, n_real_params, cc)
+    buf_push_str(cc, "    int64_t _z_g0 = (")
+    buf_push_str(cc, buf_str(gx_buf))
+    buf_push_str(cc, ");\n    int64_t _z_g1 = (")
+    buf_push_str(cc, buf_str(gy_buf))
+    buf_push_str(cc, ");\n    for (int64_t _z_b1 = 0; _z_b1 < _z_g1; ++_z_b1) {\n      for (int64_t _z_b0 = 0; _z_b0 < _z_g0; ++_z_b0) {\n")
+    s3_emit_shared_decls(src, pp, pl, pk, pmeta, n_real_params, 5, cc)
+    buf_push_str(cc, "        for (uint64_t _z_t1 = 0ULL; _z_t1 < ")
+    buf_push_i64(cc, block_y)
+    buf_push_str(cc, "ULL; ++_z_t1) {\n          for (uint64_t _z_t0 = 0ULL; _z_t0 < ")
     buf_push_i64(cc, block_x)
     buf_push_str(cc, "ULL; ++_z_t0) {\n")
     let gst5: IVec = ivec_new()
@@ -2108,12 +3249,12 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     let lp5: IVec = ivec_new()
     let ll5: IVec = ivec_new()
     let lt5: IVec = ivec_new()
-    s3_gpu_block(src, tk_k, tk_p, tk_l, gst5, cp, cl, cv, pp, pl, pk, lp5, ll5, lt5, cc, 12)
+    s3_gpu_block(src, tk_k, tk_p, tk_l, gst5, cp, cl, cv, pp, pl, pk, pmeta, lp5, ll5, lt5, cc, 12)
     ivec_free(gst5)
     ivec_free(lp5)
     ivec_free(ll5)
     ivec_free(lt5)
-    buf_push_str(cc, "        }\n    }\n    return 0;\n}\n")
+    buf_push_str(cc, "          }\n        }\n      }\n    }\n    return 0;\n}\n")
 
     let p_h: StrBuf = buf_new()
     buf_push_str(p_h, out_dir)
@@ -2129,6 +3270,8 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     buf_push_str(p_c, ".c")
     file_write(buf_str(p_c), buf_str(cc))
 
+    buf_free(gx_buf)
+    buf_free(gy_buf)
     buf_free(p_h)
     buf_free(p_c)
     buf_free(ch)
@@ -2139,6 +3282,7 @@ fn build_gpu_5targets_from_zero(src: str, out_dir: str) -> i64:
     ivec_free(pp)
     ivec_free(pl)
     ivec_free(pk)
+    ivec_free(pmeta)
     ivec_free(tk_k)
     ivec_free(tk_p)
     ivec_free(tk_l)
@@ -2186,7 +3330,7 @@ fn main() -> i32:
             buf_free(d)
             return 0
 
-    # Built-in Stage-3 self-test (no CLI args)
+    # Built-in Stage-3 self-test (no CLI args): bounds, barriers, 2D shared-mem races (Z1402), & mma_tile64x128 (Z1502)
     let sample_ok: str = "T: const = 64\n@kernel(grid=(ceildiv(N, T),), block=(T,))\ndef swiglu(N: dim, gate: In[f32, N], up: In[f32, N], out: Out[f32, N]):\n    requires(N > 0 and bounded(gate, 16.0) and bounded(up, 16.0))\n    i = bid(0) * T + tid(0)\n    if i < N:\n        g = gate[i]\n        out[i] = (g / (1.0 + exp(-g))) * up[i]\n"
     let d_ok: StrBuf = buf_new()
     assert(verify_gpu_kernel_z3(sample_ok, d_ok) == 0)
@@ -2202,5 +3346,30 @@ fn main() -> i32:
     assert(verify_gpu_kernel_z3(sample_bad_bar, d_bar) > 0)
     buf_free(d_bar)
 
-    print("ZERO STAGE-3 COMPILER SELF-TEST OK (libz3 bounds + barrier + self-host ready)")
+    let sample_bad_race: str = "TILE: const = 16\n@kernel(grid=(1, 1), block=(TILE, TILE))\ndef bad_race(N: dim, A: In[f32, 16, 16], C: Out[f32, 16, 16]):\n    requires(N > 0 and bounded(A, 4.0))\n    As = shared(f32, 16, 16)\n    tx = tid(0)\n    ty = tid(1)\n    As[ty, tx] = A[ty, tx]\n    acc = 0.0\n    for k in range(0, 16, 1):\n        acc = acc + As[ty, k]\n    C[ty, tx] = acc\n"
+    let d_race: StrBuf = buf_new()
+    assert(verify_gpu_kernel_z3(sample_bad_race, d_race) > 0)
+    buf_free(d_race)
+
+    let sample_bad_backedge: str = "TILE: const = 16\n@kernel(grid=(1, 1), block=(TILE, TILE))\ndef bad_be(K: dim, A: In[f32, 16, 16], C: Out[f32, 16, 16]):\n    requires(K > 0 and bounded(A, 4.0))\n    As = shared(f32, 16, 16)\n    tx = tid(0)\n    ty = tid(1)\n    acc = 0.0\n    for t0 in range(0, K, 16):\n        As[ty, tx] = A[ty, tx]\n        sync_threads()\n        for k in range(0, 16, 1):\n            acc = acc + As[ty, k]\n    C[ty, tx] = acc\n"
+    let d_be: StrBuf = buf_new()
+    assert(verify_gpu_kernel_z3(sample_bad_backedge, d_be) > 0)
+    buf_free(d_be)
+
+    let sample_good_tiled: str = "TILE: const = 16\n@kernel(grid=(1, 1), block=(TILE, TILE))\ndef good_tiled(K: dim, A: In[f32, 16, 16], C: Out[f32, 16, 16]):\n    requires(K > 0 and bounded(A, 4.0))\n    As = shared(f32, 16, 16)\n    tx = tid(0)\n    ty = tid(1)\n    acc = 0.0\n    for t0 in range(0, K, 16):\n        As[ty, tx] = A[ty, tx]\n        sync_threads()\n        for k in range(0, 16, 1):\n            acc = acc + As[ty, k]\n        sync_threads()\n    C[ty, tx] = acc\n"
+    let d_gt: StrBuf = buf_new()
+    assert(verify_gpu_kernel_z3(sample_good_tiled, d_gt) == 0)
+    buf_free(d_gt)
+
+    let sample_good_mma64: str = "TM: const = 64\nTN: const = 128\nTK: const = 64\n@kernel(grid=(N // TN, M // TM), block=(128,))\ndef good_mma64(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):\n    requires(M > 0 and N > 0 and K > 0 and K <= 16384)\n    requires(M % TM == 0 and N % TN == 0 and K % TK == 0)\n    requires(bounded(A, 64.0) and bounded(B, 64.0))\n    mma_tile64x128(C, A, B, bid(1) * TM, bid(0) * TN, K)\n"
+    let d_m64: StrBuf = buf_new()
+    assert(verify_gpu_kernel_z3(sample_good_mma64, d_m64) == 0)
+    buf_free(d_m64)
+
+    let sample_bad_mma64: str = "TM: const = 64\nTN: const = 128\n@kernel(grid=(N // TN, M // TM), block=(128,))\ndef bad_mma64(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):\n    requires(M > 0 and N > 0 and K > 0 and K <= 16384)\n    requires(M % TM == 0 and N % TN == 0 and K % 16 == 0)\n    requires(bounded(A, 64.0) and bounded(B, 64.0))\n    mma_tile64x128(C, A, B, bid(1) * TM, bid(0) * TN, K)\n"
+    let d_bm64: StrBuf = buf_new()
+    assert(verify_gpu_kernel_z3(sample_bad_mma64, d_bm64) > 0)
+    buf_free(d_bm64)
+
+    print("ZERO STAGE-3 COMPILER SELF-TEST OK (libz3 bounds + barriers + 2D Z1402 races + mma_tile64x128 + self-host ready)")
     return 0

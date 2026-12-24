@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 extern "C" {
@@ -30,6 +31,7 @@ int zero_launch_softmax(uint64_t N, uint64_t D, const float *x, float *y, cudaSt
 int zero_launch_softmax_vec4(uint64_t N, uint64_t D, const float *x, float *y, cudaStream_t stream);
 int zero_launch_gemm(uint64_t M, uint64_t N, uint64_t K, const float *A, const float *B, float *C, cudaStream_t stream);
 int zero_launch_gemm_wmma(uint64_t M, uint64_t N, uint64_t K, const uint16_t *A, const uint16_t *B, float *C, cudaStream_t stream);
+int zero_launch_gemm_wgmma_64x128(uint64_t M, uint64_t N, uint64_t K, const uint16_t *A, const uint16_t *B, float *C, cudaStream_t stream);
 int zero_launch_flash_attn_v2(uint64_t S, float scale, const float *Q, const float *K, const float *V, float *O, cudaStream_t stream);
 }
 
@@ -197,7 +199,65 @@ int main() {
         cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
     }
 
-    /* 8. Single-Pass Online-Softmax Causal FlashAttention-2: S=1024, D=64 */
+    /* 8. BF16 Hopper WGMMA / Async-Pipelined 64x128 GEMM (mma_tile64x128): M=2048 and M=4096 */
+    {
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            return (uint16_t)(u >> 16);
+        };
+        auto bf16_to_f32 = [](uint16_t h) -> float {
+            uint32_t u = ((uint32_t)h) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(f));
+            return f;
+        };
+        const uint64_t sizes[2] = {2048ULL, 4096ULL};
+        for (int s = 0; s < 2; ++s) {
+            const uint64_t M = sizes[s], N = sizes[s], K = sizes[s];
+            std::vector<uint16_t> h_a(M * K), h_b(K * N);
+            for (uint64_t i = 0; i < M * K; ++i) {
+                int v = (int)((i * 13ULL + 5ULL) % 17ULL) - 8;
+                h_a[i] = f32_to_bf16((float)v * 0.0625f);
+            }
+            for (uint64_t i = 0; i < K * N; ++i) {
+                int v = (int)((i * 7ULL + 3ULL) % 17ULL) - 8;
+                h_b[i] = f32_to_bf16((float)v * 0.0625f);
+            }
+            uint16_t *d_a = nullptr, *d_b = nullptr;
+            float *d_c = nullptr;
+            CUDA_OK(cudaMalloc(&d_a, M * K * sizeof(uint16_t)));
+            CUDA_OK(cudaMalloc(&d_b, K * N * sizeof(uint16_t)));
+            CUDA_OK(cudaMalloc(&d_c, M * N * sizeof(float)));
+            CUDA_OK(cudaMemcpy(d_a, h_a.data(), M * K * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(d_b, h_b.data(), K * N * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            char shape_buf[64];
+            std::snprintf(shape_buf, sizeof(shape_buf), "M=%llu,N=%llu,K=%llu",
+                          (unsigned long long)M, (unsigned long long)N, (unsigned long long)K);
+            if (bench_op("gemm_wgmma_64x128", shape_buf, 2.0 * M * N * K,
+                         (double)(M * K + K * N) * 2.0 + (double)(M * N) * 4.0, 5, 30,
+                         [&]() { return zero_launch_gemm_wgmma_64x128(M, N, K, d_a, d_b, d_c, 0); }) != 0) return 1;
+            std::vector<float> h_c(M * N);
+            CUDA_OK(cudaMemcpy(h_c.data(), d_c, M * N * sizeof(float), cudaMemcpyDeviceToHost));
+            const uint64_t coords[6][2] = {{0, 0}, {1, 7}, {17, 33}, {63, 127}, {65, 131}, {M - 1, N - 1}};
+            for (int ci = 0; ci < 6; ++ci) {
+                uint64_t r = coords[ci][0], c = coords[ci][1];
+                double ref = 0.0;
+                for (uint64_t k = 0; k < K; ++k) {
+                    ref += (double)bf16_to_f32(h_a[r * K + k]) * (double)bf16_to_f32(h_b[k * N + c]);
+                }
+                double got = (double)h_c[r * N + c];
+                if (std::fabs(got - ref) > 5e-2) {
+                    std::fprintf(stderr, "gemm_wgmma_64x128 parity FAIL at (%llu,%llu): got=%.6f ref=%.6f\n",
+                                 (unsigned long long)r, (unsigned long long)c, got, ref);
+                    return 20 + s;
+                }
+            }
+            cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
+        }
+    }
+
+    /* 9. Single-Pass Online-Softmax Causal FlashAttention-2: S=1024, D=64 */
     {
         const uint64_t S = 1024ULL, D = 64ULL;
         std::vector<float> h_q(S * D, 0.125f), h_k(S * D, 0.125f), h_v(S * D, 0.5f);

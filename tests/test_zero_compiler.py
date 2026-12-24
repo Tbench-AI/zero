@@ -526,3 +526,99 @@ def bad_wmma_bnd(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C
     r4 = verify_module(parse_zero_source(bad_bnd), resolve_targets("cuda:sm90"))
     assert r4["passed"] is False
     assert any(d["code"] == "Z1302" for d in r4["reports"][0]["diagnostics"])
+
+
+def test_v06_mma_tile64x128_verification_codegen_and_parity() -> None:
+    targets = resolve_targets("all")
+    mod = parse_zero_file(REPO_ROOT / "kernels" / "gemm_wgmma_64x128.zero")
+    res = verify_module(mod, targets)
+    assert res["passed"] is True, f"gemm_wgmma_64x128.zero failed Z3 verification: {res}"
+
+    k = mod.kernels[0]
+    from tbench_zero.codegen import emit_metal_source, emit_vulkan_source
+    cu_src = emit_gpu_source(k, resolve_targets("cuda:sm90")[0])
+    hip_src = emit_gpu_source(k, resolve_targets("hip:gfx942")[0])
+    mtl_src = emit_metal_source(k, resolve_targets("metal:apple")[0])
+    vk_src = emit_vulkan_source(k, resolve_targets("vulkan:spirv")[0])
+    c11_src = emit_c11_source(k, resolve_targets("cpu:c11")[0])
+
+    assert "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16" in cu_src
+    assert "cp.async.cg.shared.global" in cu_src
+    assert "ldmatrix.sync.aligned.x4.m8n8.shared.b16" in cu_src
+    assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in cu_src
+    assert "cudaFuncAttributeMaxDynamicSharedMemorySize" in cu_src
+    assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in hip_src
+    assert "uint16_t sA[2][64][32]" in hip_src
+    assert "simdgroup_multiply_accumulate" in mtl_src
+    assert "verified 64x128x64 tile matmul" in vk_src
+    assert "for (int64_t _ri = 0; _ri < 64; ++_ri)" in c11_src
+
+    # Interpreter numerical parity check on 64x128x64 BF16 GEMM
+    from tbench_zero.interpreter import bf16_u16_to_f32, f32_to_bf16_u16
+    rng = np.random.default_rng(2026)
+    M, N, K = 64, 128, 64
+    a_f = rng.uniform(-1.0, 1.0, size=(M, K)).astype(np.float32)
+    b_f = rng.uniform(-1.0, 1.0, size=(K, N)).astype(np.float32)
+    a_u16 = [f32_to_bf16_u16(float(x)) for x in a_f.ravel()]
+    b_u16 = [f32_to_bf16_u16(float(x)) for x in b_f.ravel()]
+    c_out = [0.0] * (M * N)
+    simulate_kernel(k, {"M": M, "N": N, "K": K, "A": a_u16, "B": b_u16, "C": c_out})
+    a_q = np.array([bf16_u16_to_f32(u) for u in a_u16], dtype=np.float32).reshape(M, K)
+    b_q = np.array([bf16_u16_to_f32(u) for u in b_u16], dtype=np.float32).reshape(K, N)
+    ref = a_q @ b_q
+    got = np.array(c_out, dtype=np.float32).reshape(M, N)
+    assert float(np.max(np.abs(got - ref))) < 1e-4
+
+
+def test_v06_mma_tile64x128_negative_counterexamples() -> None:
+    # 1. Missing K % 64 == 0 -> Z1502
+    bad_k = """
+@kernel(grid=(N // 128, M // 64), block=(128,))
+def bad64_k(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 4096)
+    requires(M % 64 == 0 and N % 128 == 0 and K % 16 == 0)
+    requires(bounded(A, 16.0) and bounded(B, 16.0))
+    mma_tile64x128(C, A, B, bid(1) * 64, bid(0) * 128, K)
+"""
+    r1 = verify_module(parse_zero_source(bad_k), resolve_targets("cuda:sm90"))
+    assert r1["passed"] is False
+    assert any(d["code"] == "Z1502" for d in r1["reports"][0]["diagnostics"])
+
+    # 2. Block size 64 < 128 warpgroup requirement -> Z1501
+    bad_blk = """
+@kernel(grid=(N // 128, M // 64), block=(64,))
+def bad64_blk(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 4096)
+    requires(M % 64 == 0 and N % 128 == 0 and K % 64 == 0)
+    requires(bounded(A, 16.0) and bounded(B, 16.0))
+    mma_tile64x128(C, A, B, bid(1) * 64, bid(0) * 128, K)
+"""
+    r2 = verify_module(parse_zero_source(bad_blk), resolve_targets("cuda:sm90"))
+    assert r2["passed"] is False
+    assert any(d["code"] == "Z1501" for d in r2["reports"][0]["diagnostics"])
+
+    # 3. Non-uniform row0 (depends on tid) -> Z1401
+    bad_uni = """
+@kernel(grid=(N // 128, M // 64), block=(128,))
+def bad64_uni(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 4096)
+    requires(M % 64 == 0 and N % 128 == 0 and K % 64 == 0)
+    requires(bounded(A, 16.0) and bounded(B, 16.0))
+    if tid(0) < 64:
+        mma_tile64x128(C, A, B, bid(1) * 64, bid(0) * 128, K)
+"""
+    r3 = verify_module(parse_zero_source(bad_uni), resolve_targets("cuda:sm90"))
+    assert r3["passed"] is False
+    assert any(d["code"] == "Z1401" for d in r3["reports"][0]["diagnostics"])
+
+    # 4. Missing bounded(...) on A/B -> Z1302
+    bad_bnd = """
+@kernel(grid=(N // 128, M // 64), block=(128,))
+def bad64_bnd(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+    requires(M > 0 and N > 0 and K > 0 and K <= 4096)
+    requires(M % 64 == 0 and N % 128 == 0 and K % 64 == 0)
+    mma_tile64x128(C, A, B, bid(1) * 64, bid(0) * 128, K)
+"""
+    r4 = verify_module(parse_zero_source(bad_bnd), resolve_targets("cuda:sm90"))
+    assert r4["passed"] is False
+    assert any(d["code"] == "Z1302" for d in r4["reports"][0]["diagnostics"])

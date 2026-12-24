@@ -188,7 +188,8 @@ static void kc_collect_locals(zc_kc_t *kc, zc_stmt_t *const *stmts, int n) {
 static bool kc_stmt_has_sync(const zc_stmt_t *st) {
     if (!st) return false;
     if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL &&
-        (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0)) return true;
+        (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0 ||
+         strcmp(st->expr->name, "mma_tile64x128") == 0)) return true;
     if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET) && st->expr && st->expr->kind == ZEX_CALL &&
         (strcmp(st->expr->name, "block_sum") == 0 || strcmp(st->expr->name, "block_max") == 0)) return true;
     if (st->kind == ZST_FOR) {
@@ -470,12 +471,16 @@ static void kc_emit_phased(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, FILE *ou
         if (!st) break;
         if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "sync_threads") == 0) {
             fprintf(out, "%*s/* sync_threads() */\n", ind, "");
-        } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+        } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL &&
+                   (strcmp(st->expr->name, "mma_tile16") == 0 || strcmp(st->expr->name, "mma_tile64x128") == 0) &&
+                   st->expr->n_args == 6) {
             const zc_expr_t *ce = st->expr;
             const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
             const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
             const zc_param_t *tb = k_find_param(kc->k, ce->args[2]->name);
             const char *dec = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_nc_bf16_to_f32" : "zero_nc_fp16_to_f32";
+            int64_t tm = (strcmp(ce->name, "mma_tile64x128") == 0) ? 64 : 16;
+            int64_t tn = (strcmp(ce->name, "mma_tile64x128") == 0) ? 128 : 16;
             fprintf(out, "%*s{\n%*s    const int64_t _mr0 = ", ind, "", ind, ""); kc_emit_expr(kc, ce->args[3], out, false);
             fprintf(out, ";\n%*s    const int64_t _mc0 = ", ind, ""); kc_emit_expr(kc, ce->args[4], out, false);
             fprintf(out, ";\n%*s    const int64_t _mk = ", ind, ""); kc_emit_expr(kc, ce->args[5], out, false);
@@ -483,8 +488,8 @@ static void kc_emit_phased(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, FILE *ou
             if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64 "ULL", tc->dims[1].const_val);
             else fprintf(out, "(uint64_t)(%s)", tc ? tc->dims[1].name : "0");
             fprintf(out, ";\n"
-                "%*s    for (int64_t _ri = 0; _ri < 16; ++_ri) {\n"
-                "%*s        for (int64_t _cj = 0; _cj < 16; ++_cj) {\n"
+                "%*s    for (int64_t _ri = 0; _ri < %" PRId64 "; ++_ri) {\n"
+                "%*s        for (int64_t _cj = 0; _cj < %" PRId64 "; ++_cj) {\n"
                 "%*s            float _acc = 0.0f;\n"
                 "%*s            for (int64_t _kk = 0; _kk < _mk; ++_kk) {\n"
                 "%*s                _acc = _acc + %s(%s[(uint64_t)(_mr0 + _ri) * (uint64_t)_mk + (uint64_t)_kk]) * %s(%s[(uint64_t)_kk * _mn + (uint64_t)(_mc0 + _cj)]);\n"
@@ -493,7 +498,7 @@ static void kc_emit_phased(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, FILE *ou
                 "%*s        }\n"
                 "%*s    }\n"
                 "%*s}\n",
-                ind, "", ind, "", ind, "", ind, "", ind, "",
+                ind, "", tm, ind, "", tn, ind, "", ind, "", ind, "",
                 dec, ta ? ta->name : "A", dec, tb ? tb->name : "B",
                 ind, "", ind, "", tc ? tc->name : "C", ind, "", ind, "", ind, "");
         } else if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET) && st->expr && st->expr->kind == ZEX_CALL &&
@@ -1547,17 +1552,21 @@ static void gpu_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const zc
         } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL) {
             if (strcmp(st->expr->name, "sync_threads") == 0) {
                 fprintf(out, "%*s__syncthreads();\n", ind, "");
-            } else if (strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+            } else if ((strcmp(st->expr->name, "mma_tile16") == 0 || strcmp(st->expr->name, "mma_tile64x128") == 0) && st->expr->n_args == 6) {
                 const zc_expr_t *ce = st->expr;
                 const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
                 const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
-                const char *fn_m = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile16_bf16" : "zero_mma_tile16_fp16";
+                bool is64 = (strcmp(ce->name, "mma_tile64x128") == 0);
+                const char *fn_m = is64
+                    ? ((ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile64x128_bf16" : "zero_mma_tile64x128_fp16")
+                    : ((ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile16_bf16" : "zero_mma_tile16_fp16");
                 fprintf(out, "%*s%s(%s, %s, %s, ", ind, "", fn_m, ce->args[0]->name, ce->args[1]->name, ce->args[2]->name);
                 gpu_emit_expr(kc, ce->args[3], t, out); fputs(", ", out);
                 gpu_emit_expr(kc, ce->args[4], t, out); fputs(", ", out);
                 gpu_emit_expr(kc, ce->args[5], t, out); fputs(", ", out);
                 if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64 "ULL", tc->dims[1].const_val);
                 else fprintf(out, "(uint64_t)(%s)", tc ? tc->dims[1].name : "0");
+                if (is64 && strcmp(t->backend, "cuda") == 0) fputs(", _zero_dyn_smem", out);
                 fputs(");\n", out);
             } else if (strcmp(st->expr->name, "store4") == 0 && st->expr->n_args >= 3) {
                 const zc_param_t *tp = k_find_param(kc->k, st->expr->args[0]->name);
@@ -1629,6 +1638,296 @@ static void emit_gpu_param_sig(const zc_kernel_t *k, FILE *out, bool with_restri
     }
 }
 
+static void emit_cuda_mma64x128_helpers(FILE *out) {
+    fputs(
+        "__device__ __forceinline__ uint64_t zero_wgmma_desc_128b(uint32_t smem_addr, uint32_t lbo_div16, uint32_t sbo_div16) {\n"
+        "    return (static_cast<uint64_t>((smem_addr >> 4) & 0x3FFFu))\n"
+        "         | (static_cast<uint64_t>(lbo_div16 & 0x3FFFu) << 16)\n"
+        "         | (static_cast<uint64_t>(sbo_div16 & 0x3FFFu) << 32) | (1ULL << 62);\n"
+        "}\n"
+        "__device__ __forceinline__ void zero_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(smem_addr), \"l\"(gmem_ptr));\n"
+        "#else\n"
+        "    (void)smem_addr; (void)gmem_ptr;\n"
+        "#endif\n"
+        "}\n"
+        "__device__ __forceinline__ void zero_cp_async_stage_64x128(\n"
+        "    uint32_t stage_smem_addr, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,\n"
+        "    int64_t row0, int64_t col0, int64_t k_base, int64_t K, uint64_t N, int lt\n"
+        ") {\n"
+        "    const int c = lt & 7, r0 = lt >> 3;\n"
+        "    const uint32_t sA_base = stage_smem_addr, sB_base = stage_smem_addr + 8192u;\n"
+        "    #pragma unroll\n"
+        "    for (int u = 0; u < 4; ++u) {\n"
+        "        const int r = r0 + u * 16, phys_c = c ^ (r & 7);\n"
+        "        zero_cp_async_cg_16(sA_base + static_cast<uint32_t>(((r << 3) | phys_c) << 4),\n"
+        "            A + static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k_base + (c << 3)));\n"
+        "    }\n"
+        "    #pragma unroll\n"
+        "    for (int p = 0; p < 2; ++p) {\n"
+        "        #pragma unroll\n"
+        "        for (int u = 0; u < 4; ++u) {\n"
+        "            const int r = r0 + u * 16, phys_c = c ^ (r & 7);\n"
+        "            zero_cp_async_cg_16(sB_base + static_cast<uint32_t>(p * 8192) + static_cast<uint32_t>(((r << 3) | phys_c) << 4),\n"
+        "                B + static_cast<uint64_t>(k_base + r) * N + static_cast<uint64_t>(col0 + p * 64 + (c << 3)));\n"
+        "        }\n"
+        "    }\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "    asm volatile(\"cp.async.commit_group;\\n\" ::);\n"
+        "#endif\n"
+        "}\n"
+        "template<bool IS_BF16>\n"
+        "__device__ __forceinline__ void zero_mma_tile64x128_cuda(\n"
+        "    float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,\n"
+        "    int64_t row0, int64_t col0, int64_t K, uint64_t N, uint8_t* dyn_smem\n"
+        ") {\n"
+        "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);\n"
+        "    const uintptr_t aligned_ptr = (reinterpret_cast<uintptr_t>(dyn_smem) + 127u) & ~static_cast<uintptr_t>(127u);\n"
+        "    const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(reinterpret_cast<void*>(aligned_ptr)));\n"
+        "    constexpr uint32_t STAGE_BYTES = 24576u;\n"
+        "    const int64_t num_k_tiles = K / 64;\n"
+        "    if (lt < 128) {\n"
+        "        zero_cp_async_stage_64x128(smem_base, A, B, row0, col0, 0, K, N, lt);\n"
+        "        if (num_k_tiles > 1) zero_cp_async_stage_64x128(smem_base + STAGE_BYTES, A, B, row0, col0, 64, K, N, lt);\n"
+        "    }\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)\n"
+        "    float d[64];\n"
+        "    #pragma unroll\n"
+        "    for (int i = 0; i < 64; ++i) d[i] = 0.0f;\n"
+        "    for (int64_t kt = 0; kt < num_k_tiles; ++kt) {\n"
+        "        const uint32_t cur_stage = static_cast<uint32_t>(kt % 3);\n"
+        "        if (lt < 128) {\n"
+        "            if (kt + 2 < num_k_tiles) {\n"
+        "                zero_cp_async_stage_64x128(smem_base + static_cast<uint32_t>((kt + 2) % 3) * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt);\n"
+        "                asm volatile(\"cp.async.wait_group 2;\\n\" ::);\n"
+        "            } else if (kt + 1 < num_k_tiles) { asm volatile(\"cp.async.wait_group 1;\\n\" ::); }\n"
+        "            else { asm volatile(\"cp.async.wait_group 0;\\n\" ::); }\n"
+        "        }\n"
+        "        __syncthreads();\n"
+        "        if (lt < 128) {\n"
+        "            const uint32_t sA_addr = smem_base + cur_stage * STAGE_BYTES, sB_addr = sA_addr + 8192u;\n"
+        "            asm volatile(\"wgmma.fence.sync.aligned;\\n\" ::: \"memory\");\n"
+        "            #pragma unroll\n"
+        "            for (int ks = 0; ks < 64; ks += 16) {\n"
+        "                const uint64_t desc_a = zero_wgmma_desc_128b(sA_addr + static_cast<uint32_t>(ks * 2), 1u, 64u);\n"
+        "                const uint64_t desc_b = zero_wgmma_desc_128b(sB_addr + static_cast<uint32_t>(ks * 128), 512u, 64u);\n"
+        "                const int scale_d = (kt == 0 && ks == 0) ? 0 : 1;\n",
+        out
+    );
+    for (int kind = 0; kind < 2; ++kind) {
+        fputs(kind == 0 ? "                if constexpr (IS_BF16) {\n" : "                } else {\n", out);
+        fputs("                    asm volatile(\"{\\n  .reg .pred p;\\n  setp.ne.b32 p, %66, 0;\\n  wgmma.mma_async.sync.aligned.m64n128k16.f32.", out);
+        fputs(kind == 0 ? "bf16.bf16 {" : "f16.f16 {", out);
+        for (int i = 0; i < 64; ++i) fprintf(out, "%s%%%d", i > 0 ? "," : "", i);
+        fputs("}, %64, %65, p, 1, 1, 0, 1;\\n}\\n\"\n                        : ", out);
+        for (int i = 0; i < 64; ++i) fprintf(out, "%s\"+f\"(d[%d])", i > 0 ? ", " : "", i);
+        fputs("\n                        : \"l\"(desc_a), \"l\"(desc_b), \"r\"(scale_d));\n", out);
+    }
+    fputs(
+        "                }\n"
+        "            }\n"
+        "            asm volatile(\"wgmma.commit_group.sync.aligned;\\n\" ::: \"memory\");\n"
+        "            asm volatile(\"wgmma.wait_group.sync.aligned 0;\\n\" ::: \"memory\");\n"
+        "        }\n"
+        "        __syncthreads();\n"
+        "    }\n"
+        "    if (lt < 128) {\n"
+        "        const int warp_id = lt >> 5, lane = lt & 31, g = lane >> 2, l = lane & 3;\n"
+        "        const int64_t r0 = row0 + warp_id * 16 + g, r1 = r0 + 8;\n"
+        "        #pragma unroll\n"
+        "        for (int j = 0; j < 16; ++j) {\n"
+        "            const int64_t c0 = col0 + j * 8 + l * 2;\n"
+        "            *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r0) * N + static_cast<uint64_t>(c0)) = make_float2(d[4 * j + 0], d[4 * j + 1]);\n"
+        "            *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r1) * N + static_cast<uint64_t>(c0)) = make_float2(d[4 * j + 2], d[4 * j + 3]);\n"
+        "        }\n"
+        "    }\n"
+        "#else\n"
+        "    float acc[2][8][4];\n"
+        "    #pragma unroll\n"
+        "    for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) for (int e = 0; e < 4; ++e) acc[mi][nj][e] = 0.0f;\n"
+        "    const int warp_id = lt >> 5, lane = lt & 31, wm = warp_id >> 1, wn = warp_id & 1;\n"
+        "    for (int64_t kt = 0; kt < num_k_tiles; ++kt) {\n"
+        "        const uint32_t cur_stage = static_cast<uint32_t>(kt % 3);\n"
+        "        if (lt < 128) {\n"
+        "            if (kt + 2 < num_k_tiles) {\n"
+        "                zero_cp_async_stage_64x128(smem_base + static_cast<uint32_t>((kt + 2) % 3) * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt);\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "                asm volatile(\"cp.async.wait_group 2;\\n\" ::);\n"
+        "#endif\n"
+        "            } else if (kt + 1 < num_k_tiles) {\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "                asm volatile(\"cp.async.wait_group 1;\\n\" ::);\n"
+        "#endif\n"
+        "            } else {\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "                asm volatile(\"cp.async.wait_group 0;\\n\" ::);\n"
+        "#endif\n"
+        "            }\n"
+        "        }\n"
+        "        __syncthreads();\n"
+        "        if (lt < 128) {\n"
+        "            const uint32_t sA_addr = smem_base + cur_stage * STAGE_BYTES, sB_addr = sA_addr + 8192u + static_cast<uint32_t>(wn * 8192);\n"
+        "            #pragma unroll\n"
+        "            for (int ks = 0; ks < 64; ks += 16) {\n"
+        "                uint32_t a_reg[2][4];\n"
+        "                #pragma unroll\n"
+        "                for (int mi = 0; mi < 2; ++mi) {\n"
+        "                    const int ra = wm * 32 + mi * 16 + (lane & 15), ca = (ks >> 3) + (lane >> 4), phys_ca = ca ^ (ra & 7);\n"
+        "                    const uint32_t addr_a = sA_addr + static_cast<uint32_t>(((ra << 3) | phys_ca) << 4);\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "                    asm volatile(\"ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(a_reg[mi][0]),\"=r\"(a_reg[mi][1]),\"=r\"(a_reg[mi][2]),\"=r\"(a_reg[mi][3]) : \"r\"(addr_a));\n"
+        "#else\n"
+        "                    a_reg[mi][0]=a_reg[mi][1]=a_reg[mi][2]=a_reg[mi][3]=0u; (void)addr_a;\n"
+        "#endif\n"
+        "                }\n"
+        "                #pragma unroll\n"
+        "                for (int np = 0; np < 4; ++np) {\n"
+        "                    uint32_t b0_0, b1_0, b0_1, b1_1;\n"
+        "                    const int rb = ks + (lane & 15), cb = np * 2 + (lane >> 4), phys_cb = cb ^ (rb & 7);\n"
+        "                    const uint32_t addr_b = sB_addr + static_cast<uint32_t>(((rb << 3) | phys_cb) << 4);\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "                    asm volatile(\"ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0_0),\"=r\"(b1_0),\"=r\"(b0_1),\"=r\"(b1_1) : \"r\"(addr_b));\n"
+        "#else\n"
+        "                    b0_0=b1_0=b0_1=b1_1=0u; (void)addr_b;\n"
+        "#endif\n"
+        "                    #pragma unroll\n"
+        "                    for (int mi = 0; mi < 2; ++mi) {\n"
+        "                        const int nj0 = np * 2, nj1 = nj0 + 1;\n"
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+        "                        if constexpr (IS_BF16) {\n"
+        "                            asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\\n\" : \"+f\"(acc[mi][nj0][0]),\"+f\"(acc[mi][nj0][1]),\"+f\"(acc[mi][nj0][2]),\"+f\"(acc[mi][nj0][3]) : \"r\"(a_reg[mi][0]),\"r\"(a_reg[mi][1]),\"r\"(a_reg[mi][2]),\"r\"(a_reg[mi][3]),\"r\"(b0_0),\"r\"(b1_0));\n"
+        "                            asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\\n\" : \"+f\"(acc[mi][nj1][0]),\"+f\"(acc[mi][nj1][1]),\"+f\"(acc[mi][nj1][2]),\"+f\"(acc[mi][nj1][3]) : \"r\"(a_reg[mi][0]),\"r\"(a_reg[mi][1]),\"r\"(a_reg[mi][2]),\"r\"(a_reg[mi][3]),\"r\"(b0_1),\"r\"(b1_1));\n"
+        "                        } else {\n"
+        "                            asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\\n\" : \"+f\"(acc[mi][nj0][0]),\"+f\"(acc[mi][nj0][1]),\"+f\"(acc[mi][nj0][2]),\"+f\"(acc[mi][nj0][3]) : \"r\"(a_reg[mi][0]),\"r\"(a_reg[mi][1]),\"r\"(a_reg[mi][2]),\"r\"(a_reg[mi][3]),\"r\"(b0_0),\"r\"(b1_0));\n"
+        "                            asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\\n\" : \"+f\"(acc[mi][nj1][0]),\"+f\"(acc[mi][nj1][1]),\"+f\"(acc[mi][nj1][2]),\"+f\"(acc[mi][nj1][3]) : \"r\"(a_reg[mi][0]),\"r\"(a_reg[mi][1]),\"r\"(a_reg[mi][2]),\"r\"(a_reg[mi][3]),\"r\"(b0_1),\"r\"(b1_1));\n"
+        "                        }\n"
+        "#endif\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        __syncthreads();\n"
+        "    }\n"
+        "    if (lt < 128) {\n"
+        "        const int g = lane >> 2, l = lane & 3;\n"
+        "        #pragma unroll\n"
+        "        for (int mi = 0; mi < 2; ++mi) {\n"
+        "            const int64_t r0 = row0 + wm * 32 + mi * 16 + g, r1 = r0 + 8;\n"
+        "            #pragma unroll\n"
+        "            for (int nj = 0; nj < 8; ++nj) {\n"
+        "                const int64_t c0 = col0 + wn * 64 + nj * 8 + l * 2;\n"
+        "                *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r0) * N + static_cast<uint64_t>(c0)) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);\n"
+        "                *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r1) * N + static_cast<uint64_t>(c0)) = make_float2(acc[mi][nj][2], acc[mi][nj][3]);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "#endif\n"
+        "    __syncthreads();\n"
+        "}\n"
+        "__device__ __forceinline__ void zero_mma_tile64x128_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint8_t* dyn_smem) { zero_mma_tile64x128_cuda<true>(C, A, B, row0, col0, K, N, dyn_smem); }\n"
+        "__device__ __forceinline__ void zero_mma_tile64x128_fp16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint8_t* dyn_smem) { zero_mma_tile64x128_cuda<false>(C, A, B, row0, col0, K, N, dyn_smem); }\n\n",
+        out
+    );
+}
+
+static void emit_hip_mma64x128_helpers(FILE *out) {
+    fputs(
+        "template<bool IS_BF16>\n"
+        "__device__ __forceinline__ void zero_mma_tile64x128_hip(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) {\n"
+        "    __shared__ uint16_t sA[2][64][32];\n"
+        "    __shared__ uint16_t sB[2][32][128];\n"
+        "    const int lt = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x), wave_id = lt >> 6, lane = lt & 63, i16 = lane & 15, g4 = (lane >> 4) * 4;\n"
+        "    zero_mfma_v4f acc[2][8];\n"
+        "    #pragma unroll\n"
+        "    for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) acc[mi][nj] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
+        "    auto load_stage = [&](int st, int64_t kb) {\n"
+        "        if (lt < 128) {\n"
+        "            const int ac = (lt & 3) * 8, ar0 = lt >> 2;\n"
+        "            #pragma unroll\n"
+        "            for (int u = 0; u < 2; ++u) { const int r = ar0 + u * 32; *reinterpret_cast<uint4*>(&sA[st][r][ac]) = *reinterpret_cast<const uint4*>(A + static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kb + ac)); }\n"
+        "            const int bc = (lt & 15) * 8, br0 = lt >> 4;\n"
+        "            #pragma unroll\n"
+        "            for (int u = 0; u < 4; ++u) { const int r = br0 + u * 8; *reinterpret_cast<uint4*>(&sB[st][r][bc]) = *reinterpret_cast<const uint4*>(B + static_cast<uint64_t>(kb + r) * N + static_cast<uint64_t>(col0 + bc)); }\n"
+        "        }\n"
+        "    };\n"
+        "    const int64_t num_tiles = K / 32;\n"
+        "    load_stage(0, 0);\n"
+        "    __syncthreads();\n"
+        "    for (int64_t kt = 0; kt < num_tiles; ++kt) {\n"
+        "        const int cur = static_cast<int>(kt & 1), nxt = cur ^ 1;\n"
+        "        if (kt + 1 < num_tiles) load_stage(nxt, (kt + 1) * 32);\n"
+        "        if (lt < 128) {\n"
+        "            #pragma unroll\n"
+        "            for (int ks = 0; ks < 32; ks += 16) {\n"
+        "                if constexpr (IS_BF16) {\n"
+        "                    zero_mfma_v4s av[2];\n"
+        "                    #pragma unroll\n"
+        "                    for (int mi = 0; mi < 2; ++mi) { const int r = wave_id * 32 + mi * 16 + i16; for (int e = 0; e < 4; ++e) av[mi][e] = static_cast<short>(sA[cur][r][ks + g4 + e]); }\n"
+        "                    #pragma unroll\n"
+        "                    for (int nj = 0; nj < 8; ++nj) { zero_mfma_v4s bv; const int c = nj * 16 + i16; for (int e = 0; e < 4; ++e) bv[e] = static_cast<short>(sB[cur][ks + g4 + e][c]); for (int mi = 0; mi < 2; ++mi) acc[mi][nj] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(bv, av[mi], acc[mi][nj], 0, 0, 0); }\n"
+        "                } else {\n"
+        "                    zero_mfma_v4h av[2];\n"
+        "                    #pragma unroll\n"
+        "                    for (int mi = 0; mi < 2; ++mi) { const int r = wave_id * 32 + mi * 16 + i16; for (int e = 0; e < 4; ++e) { uint16_t raw = sA[cur][r][ks + g4 + e]; _Float16 h; memcpy(&h, &raw, sizeof(_Float16)); av[mi][e] = h; } }\n"
+        "                    #pragma unroll\n"
+        "                    for (int nj = 0; nj < 8; ++nj) { zero_mfma_v4h bv; const int c = nj * 16 + i16; for (int e = 0; e < 4; ++e) { uint16_t raw = sB[cur][ks + g4 + e][c]; _Float16 h; memcpy(&h, &raw, sizeof(_Float16)); bv[e] = h; } for (int mi = 0; mi < 2; ++mi) acc[mi][nj] = __builtin_amdgcn_mfma_f32_16x16x16f16(bv, av[mi], acc[mi][nj], 0, 0, 0); }\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        __syncthreads();\n"
+        "    }\n"
+        "    if (lt < 128) {\n"
+        "        #pragma unroll\n"
+        "        for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) for (int e = 0; e < 4; ++e)\n"
+        "            C[static_cast<uint64_t>(row0 + wave_id * 32 + mi * 16 + g4 + e) * N + static_cast<uint64_t>(col0 + nj * 16 + i16)] = acc[mi][nj][e];\n"
+        "    }\n"
+        "    __syncthreads();\n"
+        "}\n"
+        "__device__ __forceinline__ void zero_mma_tile64x128_bf16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) { zero_mma_tile64x128_hip<true>(C, A, B, row0, col0, K, N); }\n"
+        "__device__ __forceinline__ void zero_mma_tile64x128_fp16(float* __restrict__ C, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t K, uint64_t N) { zero_mma_tile64x128_hip<false>(C, A, B, row0, col0, K, N); }\n\n",
+        out
+    );
+}
+
+static void emit_metal_mma64x128_helpers(FILE *out) {
+    for (int kind = 0; kind < 2; ++kind) {
+        const char *suf = (kind == 0) ? "bf16" : "fp16";
+        const char *dec = (kind == 0) ? "zero_bf16_to_f32" : "zero_fp16_to_f32";
+        fprintf(out,
+            "inline void zero_mma_tile64x128_%s(device float* C, device const uint16_t* A, device const uint16_t* B, int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt, threadgroup float* sa, threadgroup float* sb) {\n"
+            "    const uint sg = lt >> 5, sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 64u;\n"
+            "    simdgroup_float8x8 c_frag[4][8];\n"
+            "    if (lt < 128u) { for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 8u; ++nj) c_frag[mi][nj] = simdgroup_float8x8(0.0f); }\n"
+            "    for (int64_t kk = 0; kk < K; kk += 16) {\n"
+            "        if (lt < 128u) {\n"
+            "            for (uint idx = lt; idx < 1024u; idx += 128u) { uint r = idx >> 4, c = idx & 15u; sa[idx] = %s(A[static_cast<uint64_t>(row0+r)*static_cast<uint64_t>(K)+static_cast<uint64_t>(kk+c)]); }\n"
+            "            for (uint idx = lt; idx < 2048u; idx += 128u) { uint r = idx >> 7, c = idx & 127u; sb[idx] = %s(B[static_cast<uint64_t>(kk+r)*N+static_cast<uint64_t>(col0+c)]); }\n"
+            "        }\n"
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "        if (lt < 128u) {\n"
+            "            for (uint ks = 0u; ks < 16u; ks += 8u) {\n"
+            "                simdgroup_float8x8 a_f[4];\n"
+            "                for (uint mi = 0u; mi < 4u; ++mi) simdgroup_load(a_f[mi], sa, 16, ulong2(ks, sg_m + mi * 8u));\n"
+            "                for (uint nj = 0u; nj < 8u; ++nj) {\n"
+            "                    simdgroup_float8x8 b_f; simdgroup_load(b_f, sb, 128, ulong2(sg_n + nj * 8u, ks));\n"
+            "                    for (uint mi = 0u; mi < 4u; ++mi) simdgroup_multiply_accumulate(c_frag[mi][nj], a_f[mi], b_f, c_frag[mi][nj]);\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    }\n"
+            "    if (lt < 128u) {\n"
+            "        for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 8u; ++nj)\n"
+            "            simdgroup_store(c_frag[mi][nj], C + static_cast<uint64_t>(row0 + sg_m + mi * 8u) * N + static_cast<uint64_t>(col0 + sg_n + nj * 8u), N);\n"
+            "    }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "}\n",
+            suf, dec, dec);
+    }
+    fputc('\n', out);
+}
+
 bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_target_t *t, FILE *out) {
     bool is_cuda = strcmp(t->backend, "cuda") == 0;
     int w = t->subgroup_width;
@@ -1638,7 +1937,7 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     fprintf(out, "/* Kernel: %s | Target: %s (%s) | Subgroup: %d */\n\n", k->name, t->id, t->arch, w);
     fprintf(out, "%s\n%s#include <math.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n",
             is_cuda ? "#include <cuda_runtime.h>" : "#include <hip/hip_runtime.h>",
-            (is_cuda && k->uses_tile_mma) ? "#include <mma.h>\n#include <cuda_bf16.h>\n#include <cuda_fp16.h>\n" : "");
+            (is_cuda && (k->uses_tile_mma || k->uses_tile_mma64x128)) ? "#include <mma.h>\n#include <cuda_bf16.h>\n#include <cuda_fp16.h>\n" : "");
     fputs(
         "struct alignas(16) zero_f32x4 { float x; float y; float z; float w; };\n\n"
         "[[maybe_unused]] static inline bool zero_ptrs_overlap(const void* a, uint64_t a_bytes, const void* b, uint64_t b_bytes) {\n"
@@ -1793,6 +2092,18 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
             );
         }
     }
+    if (k->uses_tile_mma64x128) {
+        if (is_cuda) {
+            emit_cuda_mma64x128_helpers(out);
+        } else {
+            if (!k->uses_tile_mma) {
+                fputs("typedef short zero_mfma_v4s __attribute__((ext_vector_type(4)));\n"
+                      "typedef _Float16 zero_mfma_v4h __attribute__((ext_vector_type(4)));\n"
+                      "typedef float zero_mfma_v4f __attribute__((ext_vector_type(4)));\n", out);
+            }
+            emit_hip_mma64x128_helpers(out);
+        }
+    }
     if (k->uses_block_sum) {
         if (is_cuda) {
             fputs("__device__ __forceinline__ float zero_subgroup_sum(float v) {\n    #pragma unroll\n    for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d, 32);\n    return v;\n}\n", out);
@@ -1836,6 +2147,9 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     fprintf(out, "extern \"C\" __global__ void zero_%s(", k->name);
     emit_gpu_param_sig(k, out, true);
     fputs(") {\n", out);
+    if (is_cuda && k->uses_tile_mma64x128) {
+        fputs("    extern __shared__ uint8_t _zero_dyn_smem[];\n", out);
+    }
     for (int i = 0; i < k->n_shared; ++i) {
         fprintf(out, "    __shared__ float %s", k->shared_list[i]->name);
         for (int d = 0; d < k->shared_list[i]->n_shared_dims; ++d) fprintf(out, "[%" PRId64 "]", k->shared_list[i]->shared_dims[d]);
@@ -1902,7 +2216,13 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     fprintf(out, "), 1u);\n    dim3 block(%" PRId64 "u, %" PRId64 "u, 1u);\n",
             k->block[0], k->n_block > 1 ? k->block[1] : 1);
     if (is_cuda) {
-        fprintf(out, "    zero_%s<<<grid, block, 0, stream>>>(", k->name);
+        if (k->uses_tile_mma64x128) {
+            fputs("    constexpr size_t _dyn_smem = 73856u;\n", out);
+            fprintf(out, "    if (cudaFuncSetAttribute(zero_%s, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(_dyn_smem)) != cudaSuccess) return 5;\n", k->name);
+            fprintf(out, "    zero_%s<<<grid, block, _dyn_smem, stream>>>(", k->name);
+        } else {
+            fprintf(out, "    zero_%s<<<grid, block, 0, stream>>>(", k->name);
+        }
         for (int i = 0; i < k->n_params; ++i) { if (i > 0) fputs(", ", out); fputs(k->params[i].name, out); }
         fputs(");\n    return (cudaGetLastError() == cudaSuccess) ? 0 : 5;\n}\n", out);
     } else {
@@ -2093,18 +2413,22 @@ static void msl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const zc
         } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL) {
             if (strcmp(st->expr->name, "sync_threads") == 0) {
                 fprintf(out, "%*sthreadgroup_barrier(mem_flags::mem_threadgroup);\n", ind, "");
-            } else if (strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+            } else if ((strcmp(st->expr->name, "mma_tile16") == 0 || strcmp(st->expr->name, "mma_tile64x128") == 0) && st->expr->n_args == 6) {
                 const zc_expr_t *ce = st->expr;
                 const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
                 const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
-                const char *fn_m = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile16_bf16" : "zero_mma_tile16_fp16";
+                bool is64 = (strcmp(ce->name, "mma_tile64x128") == 0);
+                const char *fn_m = is64
+                    ? ((ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile64x128_bf16" : "zero_mma_tile64x128_fp16")
+                    : ((ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_mma_tile16_bf16" : "zero_mma_tile16_fp16");
                 fprintf(out, "%*s%s(%s, %s, %s, ", ind, "", fn_m, ce->args[0]->name, ce->args[1]->name, ce->args[2]->name);
                 msl_emit_expr(kc, ce->args[3], t, out); fputs(", ", out);
                 msl_emit_expr(kc, ce->args[4], t, out); fputs(", ", out);
                 msl_emit_expr(kc, ce->args[5], t, out); fputs(", ", out);
                 if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64 "ULL", tc->dims[1].const_val);
                 else fprintf(out, "(uint64_t)(_params.%s)", tc ? tc->dims[1].name : "0");
-                fputs(", _lt, _zero_mma_a, _zero_mma_b, _zero_mma_c);\n", out);
+                if (is64) fputs(", _lt, _zero_mma64_a, _zero_mma64_b);\n", out);
+                else fputs(", _lt, _zero_mma_a, _zero_mma_b, _zero_mma_c);\n", out);
             } else if (strcmp(st->expr->name, "store4") == 0 && st->expr->n_args >= 3) {
                 const zc_param_t *tp = k_find_param(kc->k, st->expr->args[0]->name);
                 if (tp->ty == ZTY_TENSOR_BF16 || tp->ty == ZTY_TENSOR_FP16) {
@@ -2158,7 +2482,7 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
 
     fprintf(out, "// Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python)\n");
     fprintf(out, "// Kernel: %s | Target: %s (Apple Silicon Metal 3.1)\n\n#include <metal_stdlib>\n%susing namespace metal;\n\n",
-            k->name, t->id, k->uses_tile_mma ? "#include <metal_simdgroup_matrix>\n" : "");
+            k->name, t->id, (k->uses_tile_mma || k->uses_tile_mma64x128) ? "#include <metal_simdgroup_matrix>\n" : "");
     fputs("inline float zero_v4_max_elem(float4 v) { return metal::fmax(metal::fmax(v.x, v.y), metal::fmax(v.z, v.w)); }\n"
           "inline float zero_v4_sum_elem(float4 v) { return (v.x + v.y) + (v.z + v.w); }\n\n", out);
     if (has_scalars) {
@@ -2235,6 +2559,9 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
             out
         );
     }
+    if (k->uses_tile_mma64x128) {
+        emit_metal_mma64x128_helpers(out);
+    }
     if (k->uses_block_sum) {
         fputs(
             "template<int BLOCK, int W>\ninline float zero_block_sum(float v, threadgroup float* scratch, uint t) {\n"
@@ -2280,6 +2607,9 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
     }
     if (k->uses_tile_mma) {
         fputs("    threadgroup float _zero_mma_a[256];\n    threadgroup float _zero_mma_b[256];\n    threadgroup float _zero_mma_c[256];\n", out);
+    }
+    if (k->uses_tile_mma64x128) {
+        fputs("    threadgroup float _zero_mma64_a[1024];\n    threadgroup float _zero_mma64_b[2048];\n", out);
     }
     zc_kc_t kc;
     memset(&kc, 0, sizeof(kc));
@@ -2480,11 +2810,15 @@ static void glsl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const z
         } else if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL) {
             if (strcmp(st->expr->name, "sync_threads") == 0) {
                 fprintf(out, "%*sbarrier();\n", ind, "");
-            } else if (strcmp(st->expr->name, "mma_tile16") == 0 && st->expr->n_args == 6) {
+            } else if ((strcmp(st->expr->name, "mma_tile16") == 0 || strcmp(st->expr->name, "mma_tile64x128") == 0) && st->expr->n_args == 6) {
                 const zc_expr_t *ce = st->expr;
                 const zc_param_t *tc = k_find_param(kc->k, ce->args[0]->name);
                 const zc_param_t *ta = k_find_param(kc->k, ce->args[1]->name);
                 const char *lfn = (ta && ta->ty == ZTY_TENSOR_BF16) ? "zero_bf16_load" : "zero_fp16_load";
+                bool is64 = (strcmp(ce->name, "mma_tile64x128") == 0);
+                unsigned total_out = is64 ? 8192u : 256u;
+                unsigned cshift = is64 ? 7u : 4u;
+                unsigned cmask = is64 ? 127u : 15u;
                 int64_t btt = kc->k->block[0] * (kc->k->n_block > 1 ? kc->k->block[1] : 1);
                 int tid = ++kc->tmp_id;
                 fprintf(out, "%*s{\n%*s    int _mr0_%d = ", ind, "", ind, "", tid); glsl_emit_expr(kc, ce->args[3], t, out);
@@ -2494,8 +2828,8 @@ static void glsl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const z
                 if (tc && tc->dims[1].is_const) fprintf(out, "%" PRId64, tc->dims[1].const_val);
                 else fprintf(out, "pc.%s", tc ? tc->dims[1].name : "0");
                 fprintf(out, ";\n"
-                    "%*s    for (uint _idx = gl_LocalInvocationIndex; _idx < 256u; _idx += %" PRId64 "u) {\n"
-                    "%*s        int _ri = int(_idx >> 4u), _cj = int(_idx & 15u);\n"
+                    "%*s    for (uint _idx = gl_LocalInvocationIndex; _idx < %uu; _idx += %" PRId64 "u) {\n"
+                    "%*s        int _ri = int(_idx >> %uu), _cj = int(_idx & %uu);\n"
                     "%*s        float _acc = 0.0;\n"
                     "%*s        for (int _kk = 0; _kk < _mk_%d; ++_kk) {\n"
                     "%*s            int _ao = (_mr0_%d + _ri) * _mk_%d + _kk, _bo = _kk * _mn_%d + (_mc0_%d + _cj);\n"
@@ -2503,7 +2837,7 @@ static void glsl_emit_stmts(zc_kc_t *kc, zc_stmt_t *const *stmts, int n, const z
                     "%*s        }\n"
                     "%*s        %s_data[(_mr0_%d + _ri) * _mn_%d + (_mc0_%d + _cj)] = _acc;\n"
                     "%*s    }\n%*s    barrier();\n%*s}\n",
-                    ind, "", btt, ind, "", ind, "", ind, "", tid,
+                    ind, "", total_out, btt, ind, "", cshift, cmask, ind, "", ind, "", tid,
                     ind, "", tid, tid, tid, tid,
                     ind, "", lfn, ce->args[1]->name, lfn, ce->args[2]->name,
                     ind, "", ind, "", ce->args[0]->name, tid, tid, tid,

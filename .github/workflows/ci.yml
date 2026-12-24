@@ -28,7 +28,7 @@ jobs:
         run: python -W error::SyntaxWarning -m compileall -q src tests examples/interop/python_ctypes_example.py
       - name: Run full pytest suite (frontend, Z3 proofs, all 6 layers, differential tests)
         run: pytest -v
-      - name: Emit all 6-target artifacts for all 14 verified LLM kernels
+      - name: Emit all 6-target artifacts for all 15 verified LLM kernels
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           for k in kernels/*.zero; do
@@ -36,6 +36,7 @@ jobs:
             zero build "$k" --target all --out dist_build
           done
           zero check kernels/gemm_wmma.zero --target all --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['passed'] and d['verify_ms'] >= 0"
+          zero check kernels/gemm_wgmma_64x128.zero --target all --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['passed'] and d['verify_ms'] >= 0"
       - name: Upload generated native sources for vendor GPU compiler jobs
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
@@ -123,8 +124,19 @@ jobs:
                   mma_tile16(C, A, B, bid(1) * TILE, bid(0) * TILE, K)
           EOF
           must_fail Z1401 ./native/zeroc check /tmp/neg_mma_div.zero --target cuda:sm90
+          cat <<'EOF' > /tmp/neg_mma64_align.zero
+          TM: const = 64
+          TN: const = 128
+          @kernel(grid=(ceildiv(N, TN), ceildiv(M, TM)), block=(128,))
+          def bad_mma64_align(M: dim, N: dim, K: dim, A: In[bf16, M, K], B: In[bf16, K, N], C: Out[f32, M, N]):
+              requires(M > 0 and N > 0 and K > 0 and K <= 1024 and M % 64 == 0 and N % 128 == 0 and K % 32 == 0)
+              requires(bounded(A, 4.0) and bounded(B, 4.0))
+              mma_tile64x128(C, A, B, bid(1) * TM, bid(0) * TN, K)
+          EOF
+          must_fail Z1502 ./native/zeroc check /tmp/neg_mma64_align.zero --target cuda:sm90
           ./native/zeroc check kernels/gemm_wmma.zero --target all --json | grep -q '"passed":true'
-      - name: Verify and build all 14 LLM kernels across all 6 hardware targets natively (zero Python)
+          ./native/zeroc check kernels/gemm_wgmma_64x128.zero --target all --json | grep -q '"passed":true'
+      - name: Verify and build all 15 LLM kernels across all 6 hardware targets natively (zero Python)
         env:
           ASAN_OPTIONS: detect_leaks=0
         run: |
@@ -191,16 +203,37 @@ jobs:
           }
           /tmp/zc_s3_gen2 check kernels/swiglu.zero
           /tmp/zc_s3_gen2 check kernels/adamw.zero
+          /tmp/zc_s3_gen2 check kernels/gemm.zero
+          /tmp/zc_s3_gen2 check kernels/gemm_wmma.zero
+          /tmp/zc_s3_gen2 check kernels/gemm_wgmma_64x128.zero
           s3_must_fail Z1001 /tmp/zc_s3_gen2 check examples/unsafe_bounds.zero
           s3_must_fail Z1401 /tmp/zc_s3_gen2 check examples/unsafe_barrier.zero
           s3_must_fail Z1301 /tmp/zc_s3_gen2 check examples/unsafe_epsilon.zero
           s3_must_fail Z1302 /tmp/zc_s3_gen2 check examples/unsafe_exp_overflow.zero
+          s3_must_fail Z1402 /tmp/zc_s3_gen2 check /tmp/neg_race.zero
+          cat <<'EOF' > /tmp/neg_backedge_race.zero
+          T: const = 16
+          @kernel(grid=(1,), block=(T,))
+          def backedge_race(x: In[f32, T], y: Out[f32, T]):
+              requires(bounded(x, 1.0))
+              s = shared(f32, T)
+              t = tid(0)
+              for it in range(0, 4, 1):
+                  s[t] = x[t]
+                  sync_threads()
+                  y[t] = s[(t + 1) % T]
+          EOF
+          s3_must_fail Z1402 /tmp/zc_s3_gen2 check /tmp/neg_backedge_race.zero
+          s3_must_fail Z1502 /tmp/zc_s3_gen2 check /tmp/neg_mma64_align.zero
           /tmp/zc_s3_gen2 build kernels/swiglu.zero native_dist_build/stage3_gpu
           /tmp/zc_s3_gen2 build kernels/adamw.zero native_dist_build/stage3_gpu
-          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -Inative_dist_build/stage3_gpu -c native_dist_build/stage3_gpu/swiglu.c -o /tmp/s3_swiglu.o
-          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -Inative_dist_build/stage3_gpu -c native_dist_build/stage3_gpu/adamw_step.c -o /tmp/s3_adamw.o
+          /tmp/zc_s3_gen2 build kernels/gemm.zero native_dist_build/stage3_gpu
+          /tmp/zc_s3_gen2 build kernels/gemm_wmma.zero native_dist_build/stage3_gpu
+          /tmp/zc_s3_gen2 build kernels/gemm_wgmma_64x128.zero native_dist_build/stage3_gpu
+          for s3c in swiglu adamw_step gemm gemm_wmma gemm_wgmma_64x128; do
+            clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+              -Inative_dist_build/stage3_gpu -c "native_dist_build/stage3_gpu/${s3c}.c" -o "/tmp/s3_${s3c}.o"
+          done
       - name: Upload native zeroc-emitted GPU sources for all 4 real vendor compiler jobs
         uses: actions/upload-artifact@v4
         with:
@@ -218,7 +251,7 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y clang
       - run: python -m pip install -e ".[verify,test]"
-      - name: Run native C11 differential tests across all 14 LLM kernels (warp=32 and wave=64)
+      - name: Run native C11 differential tests across all 15 LLM kernels (warp=32 and wave=64)
         run: |
           for k in kernels/*.zero; do
             zero test "$k" --backend cpu --cpu-subgroup 32
@@ -228,6 +261,7 @@ jobs:
           zero test kernels/softmax.zero --backend cpu --cpu-subgroup 64
           zero test kernels/softmax_vec4.zero --backend cpu --cpu-subgroup 64
           zero test kernels/gemm_wmma.zero --backend cpu --cpu-subgroup 64
+          zero test kernels/gemm_wgmma_64x128.zero --backend cpu --cpu-subgroup 64
       - name: Compile and execute C11 kernels + zero_tensor runtime + interop example under Clang ASan/UBSan
         run: |
           for k in kernels/*.zero; do
@@ -292,7 +326,7 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 14 CUDA kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real CUDA benchmark harness
+      - name: Compile all 15 CUDA kernels (Stage-0 + Stage-2 + Stage-3, sm_90, sm_90a WGMMA, sm_100) and link CUDA benchmark harness
         run: |
           nvcc --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
@@ -302,16 +336,21 @@ jobs:
               echo "nvcc sm_90: $f"
               nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
             done
+            if [ -f "$dir/gemm_wgmma_64x128.sm90.cu" ]; then
+              echo "nvcc sm_90a (Hopper native WGMMA): $dir/gemm_wgmma_64x128.sm90.cu"
+              nvcc -std=c++17 -O3 -arch=sm_90a --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$dir/gemm_wgmma_64x128.sm90.cu" -o "$dir/gemm_wgmma_64x128.sm90a.o"
+            fi
             for f in "$dir"/*.sm100.cu; do
               [ -f "$f" ] || continue
               echo "nvcc sm_100: $f"
               nvcc -std=c++17 -O3 -arch=sm_100 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false -c "$f" -o "${f%.cu}.o"
             done
           done
-          nvcc -std=c++17 -O3 -arch=sm_90 --ftz=false --prec-div=true --prec-sqrt=true --fmad=false \
+          nvcc -std=c++17 -O3 -arch=sm_90a --ftz=false --prec-div=true --prec-sqrt=true --fmad=false \
             benchmarks/cuda_bench.cu native_dist_build/swiglu.sm90.cu native_dist_build/swiglu_bf16.sm90.cu \
             native_dist_build/add_rms.sm90.cu native_dist_build/softmax.sm90.cu native_dist_build/softmax_vec4.sm90.cu \
-            native_dist_build/gemm.sm90.cu native_dist_build/gemm_wmma.sm90.cu native_dist_build/flash_attn_v2.sm90.cu \
+            native_dist_build/gemm.sm90.cu native_dist_build/gemm_wmma.sm90.cu native_dist_build/gemm_wgmma_64x128.sm90.cu \
+            native_dist_build/flash_attn_v2.sm90.cu \
             -o /tmp/cuda_bench
           ls -lh dist_build/*.o native_dist_build/*.o /tmp/cuda_bench
 
@@ -331,7 +370,7 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 14 HIP kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real HIP benchmark harness
+      - name: Compile all 15 HIP kernels (Stage-0 Python + Stage-2 zeroc + Stage-3 self-hosted) and link real HIP benchmark harness
         run: |
           /opt/rocm/bin/hipcc --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
@@ -345,7 +384,8 @@ jobs:
           HIP_PLATFORM=amd /opt/rocm/bin/hipcc -std=c++17 -O3 -x hip --offload-arch=gfx942 -fno-fast-math -ffp-contract=off \
             benchmarks/hip_bench.hip native_dist_build/swiglu.gfx942.hip native_dist_build/swiglu_bf16.gfx942.hip \
             native_dist_build/add_rms.gfx942.hip native_dist_build/softmax.gfx942.hip native_dist_build/softmax_vec4.gfx942.hip \
-            native_dist_build/gemm.gfx942.hip native_dist_build/gemm_wmma.gfx942.hip native_dist_build/flash_attn_v2.gfx942.hip \
+            native_dist_build/gemm.gfx942.hip native_dist_build/gemm_wmma.gfx942.hip native_dist_build/gemm_wgmma_64x128.gfx942.hip \
+            native_dist_build/flash_attn_v2.gfx942.hip \
             -o /tmp/hip_bench
           ls -lh dist_build/*.o native_dist_build/*.o /tmp/hip_bench
 
@@ -363,7 +403,7 @@ jobs:
           name: native-zero-generated-sources
           path: native_dist_build
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools
-      - name: Compile all 14 Vulkan GLSL 4.50 compute shaders (Stage-0 + Stage-2 + Stage-3) to SPIR-V (Vulkan 1.2 subgroups)
+      - name: Compile all 15 Vulkan GLSL 4.50 compute shaders (Stage-0 + Stage-2 + Stage-3) to SPIR-V (Vulkan 1.2 subgroups)
         run: |
           glslangValidator --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do
@@ -389,7 +429,7 @@ jobs:
         with:
           name: native-zero-generated-sources
           path: native_dist_build
-      - name: Compile all 14 Apple Metal shaders (Stage-0 + Stage-2 + Stage-3) to AIR (.air)
+      - name: Compile all 15 Apple Metal shaders (Stage-0 + Stage-2 + Stage-3) to AIR (.air)
         run: |
           xcrun -sdk macosx metal --version
           for dir in dist_build native_dist_build native_dist_build/stage3_gpu; do

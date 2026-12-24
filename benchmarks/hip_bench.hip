@@ -25,6 +25,7 @@ int zero_launch_softmax(uint64_t N, uint64_t D, const float *x, float *y, hipStr
 int zero_launch_softmax_vec4(uint64_t N, uint64_t D, const float *x, float *y, hipStream_t stream);
 int zero_launch_gemm(uint64_t M, uint64_t N, uint64_t K, const float *A, const float *B, float *C, hipStream_t stream);
 int zero_launch_gemm_wmma(uint64_t M, uint64_t N, uint64_t K, const uint16_t *A, const uint16_t *B, float *C, hipStream_t stream);
+int zero_launch_gemm_wgmma_64x128(uint64_t M, uint64_t N, uint64_t K, const uint16_t *A, const uint16_t *B, float *C, hipStream_t stream);
 int zero_launch_flash_attn_v2(uint64_t S, float scale, const float *Q, const float *K, const float *V, float *O, hipStream_t stream);
 }
 
@@ -156,6 +157,28 @@ int main() {
         if (bench_op("gemm_wmma", "M=2048,N=2048,K=2048", 2.0 * WM * WN * WK, (double)(WM * WK + WK * WN) * 2.0 + (double)(WM * WN) * 4.0, 5, 30,
                      [&]() { return zero_launch_gemm_wmma(WM, WN, WK, d_wa, d_wb, d_wc, 0); }) != 0) return 1;
         HIP_OK(hipFree(d_wa)); HIP_OK(hipFree(d_wb)); HIP_OK(hipFree(d_wc));
+    }
+
+    {
+        const uint64_t sizes[2] = {2048ULL, 4096ULL};
+        for (int s = 0; s < 2; ++s) {
+            const uint64_t WM = sizes[s], WN = sizes[s], WK = sizes[s];
+            std::vector<uint16_t> h_wa(WM * WK, 0x3E80), h_wb(WK * WN, 0x3F00);
+            uint16_t *d_wa = nullptr, *d_wb = nullptr;
+            float *d_wc = nullptr;
+            HIP_OK(hipMalloc(&d_wa, WM * WK * sizeof(uint16_t)));
+            HIP_OK(hipMalloc(&d_wb, WK * WN * sizeof(uint16_t)));
+            HIP_OK(hipMalloc(&d_wc, WM * WN * sizeof(float)));
+            HIP_OK(hipMemcpy(d_wa, h_wa.data(), WM * WK * sizeof(uint16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_wb, h_wb.data(), WK * WN * sizeof(uint16_t), hipMemcpyHostToDevice));
+            char shape_buf[64];
+            std::snprintf(shape_buf, sizeof(shape_buf), "M=%llu,N=%llu,K=%llu",
+                          (unsigned long long)WM, (unsigned long long)WN, (unsigned long long)WK);
+            if (bench_op("gemm_wgmma_64x128", shape_buf, 2.0 * WM * WN * WK,
+                         (double)(WM * WK + WK * WN) * 2.0 + (double)(WM * WN) * 4.0, 5, 30,
+                         [&]() { return zero_launch_gemm_wgmma_64x128(WM, WN, WK, d_wa, d_wb, d_wc, 0); }) != 0) return 1;
+            HIP_OK(hipFree(d_wa)); HIP_OK(hipFree(d_wb)); HIP_OK(hipFree(d_wc));
+        }
     }
 
     {

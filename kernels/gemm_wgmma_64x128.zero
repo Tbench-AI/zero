@@ -1,0 +1,28 @@
+# Tbench Zero: Formally Verified High-Roofline 64x128 BF16 Tensor/WGMMA GEMM
+# Compiles identically to:
+#   - NVIDIA Hopper sm_90a: native warpgroup wgmma.mma_async.sync.aligned.m64n128k16 + 3-stage cp.async + 128B swizzle
+#   - NVIDIA CUDA sm_90 / sm_100: 3-stage cp.async.cg.shared.global + 128B swizzled SMEM + ldmatrix.x4 + mma.sync.aligned.m16n8k16
+#   - AMD ROCm CDNA3 gfx942: 24 KiB double-buffered LDS + vectorized uint4 loads + __builtin_amdgcn_mfma_f32_16x16x16bf16_1k
+#   - Apple Silicon Metal 3.1: 12 KiB threadgroup memory + 4x simdgroup_float8x8
+#   - Vulkan GLSL 4.50 -> SPIR-V & CPU C11 exact reference
+
+TM: const = 64
+TN: const = 128
+TK: const = 64
+BLOCK_THREADS: const = 128
+
+@kernel(grid=(N // TN, M // TM), block=(BLOCK_THREADS,))
+def gemm_wgmma_64x128(
+    M: dim,
+    N: dim,
+    K: dim,
+    A: In[bf16, M, K],
+    B: In[bf16, K, N],
+    C: Out[f32, M, N],
+):
+    requires(M > 0 and N > 0 and K > 0 and K <= 16384)
+    requires(M % TM == 0 and N % TN == 0 and K % TK == 0)
+    requires(bounded(A, 64.0) and bounded(B, 64.0))
+    row0 = bid(1) * TM
+    col0 = bid(0) * TN
+    mma_tile64x128(C, A, B, row0, col0, K)
