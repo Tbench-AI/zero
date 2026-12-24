@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 ZERO_VERIFY_SCHEMA = "zero.verify/0.1"
 ZERO_ABI_SCHEMA = "zero.abi/0.1"
 

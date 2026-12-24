@@ -115,9 +115,19 @@ Every kernel below verifies across all 6 hardware targets and passes offline dif
 
 ---
 
-## Quickstart (Runs Offline on Any Laptop, Zero GPU Required)
+## Quickstart (1-Command Install or Offline Source Build, Zero GPU Required)
 
 ```bash
+# Option A: Prebuilt standalone native `zeroc` binary (Linux x86_64 / macOS arm64, SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/Tbench-AI/zero/main/scripts/install.sh | sh
+
+# Windows PowerShell:
+# irm https://raw.githubusercontent.com/Tbench-AI/zero/main/scripts/install.ps1 | iex
+
+# Option B: Python CLI + Z3 verifier directly from GitHub
+pip install "tbench-zero[verify] @ git+https://github.com/Tbench-AI/zero.git"
+
+# Option C: Editable checkout
 pip install -e ".[verify,test]"
 
 # 1. Catch real GPU bugs with minimal Z3 counterexamples

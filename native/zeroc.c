@@ -37,7 +37,7 @@
 #define ZERO_MKDIR(p) mkdir((p), 0755)
 #endif
 
-#define ZEROC_VERSION "0.6.0-native"
+#define ZEROC_VERSION "0.6.1-native"
 
 static const zc_target_t ALL_TARGETS[] = {
     {"cuda:sm90",    "cuda",   "sm_90",         32, 1024, 49152},
