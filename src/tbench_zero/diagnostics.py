@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Structured diagnostics and source-span formatting for Tbench Zero."""
 
 from __future__ import annotations

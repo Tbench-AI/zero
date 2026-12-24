@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Heterogeneous multi-vendor distributed training planner & TCP/DiLoCo runtime (`zero-dist`).
 
 Enables pooling heterogeneous GPUs across vendors (NVIDIA CUDA, AMD ROCm, Apple Metal,

@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Reproducible latency & roofline benchmark harness (`zero bench`).
 
 Measures real execution latency and effective bandwidth/GFLOP/s on the local C11 backend

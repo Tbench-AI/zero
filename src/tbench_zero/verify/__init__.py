@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Formal verification engine for Tbench Zero GPU kernels."""
 
 from .solver import get_z3_version, require_z3

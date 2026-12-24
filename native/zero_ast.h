@@ -1,4 +1,8 @@
 /*
+ * Copyright 2026 Tbench Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
  * Tbench Zero — Native Stage-2 Compiler AST & IR Definitions
  * Supports BOTH:
  *   - Tier 1: Zero Host Language (`fn`, `struct`, `let`, `var`, `for`, `while`, `break`, `continue`,

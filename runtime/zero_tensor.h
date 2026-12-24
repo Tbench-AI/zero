@@ -1,3 +1,7 @@
+/*
+ * Copyright 2026 Tbench Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* Tbench Zero Lightweight GIL-Free C11 Tensor Runtime (Apache-2.0)
  *
  * Guarantees 16-byte aligned memory allocations compatible with Zero's verified

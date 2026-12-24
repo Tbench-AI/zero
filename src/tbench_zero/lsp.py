@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Stdio JSON-RPC 2.0 Language Server Protocol (`zero lsp`) publishing live Z3 diagnostics."""
 
 from __future__ import annotations

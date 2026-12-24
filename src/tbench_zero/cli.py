@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Command-line interface for Tbench Zero (`zero`)."""
 
 from __future__ import annotations

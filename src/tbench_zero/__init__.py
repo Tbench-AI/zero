@@ -1,8 +1,10 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Tbench Zero: formally verified multi-vendor GPU kernel language & AI compute stack."""
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 ZERO_VERIFY_SCHEMA = "zero.verify/0.1"
 ZERO_ABI_SCHEMA = "zero.abi/0.1"
 

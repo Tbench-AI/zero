@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Portable phase-based CPU C11 workgroup simulator backend (.c and .h)."""
 
 from __future__ import annotations

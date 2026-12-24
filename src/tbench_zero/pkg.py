@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Proof-carrying package manager (`zero pkg init | pack | verify | install | list`).
 
 Packages a `.zero` kernel alongside its `zero.toml` manifest, SHA-256 digests, generated

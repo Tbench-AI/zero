@@ -1,3 +1,7 @@
+/*
+ * Copyright 2026 Tbench Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* Tbench Zero Live Multi-Vendor / Multi-GPU Collective Runtime (Pure C11, Apache-2.0)
  *
  * Vendor-neutral TCP collective communication across heterogeneous workers

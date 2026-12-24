@@ -2,7 +2,24 @@
 
 **Write an AI/GPU kernel once. Prove memory bounds, alignment, integer safety, numerical preconditions, barrier uniformity, and shared-memory race freedom before launch. Compile cleanly to zero-dependency NVIDIA CUDA, AMD ROCm HIP, Apple Silicon Metal, Vulkan SPIR-V, and portable CPU C11.**
 
-Zero (`tbench-zero` v0.5.0) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+Zero (`tbench-zero` v0.6.0) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90`/`sm_90a` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+
+---
+
+## Measured Physical NVIDIA H100 80GB HBM3 Benchmarks (`v0.6.0`)
+
+Captured directly on a physical **NVIDIA H100 80GB HBM3** (`cc 9.0`, CUDA `12.8` `nvcc` / PyTorch `2.16.0+cu132`, strict `--ftz=false --prec-div=true --prec-sqrt=true --fmad=false`; raw JSON at [`benchmarks/results_h100.json`](benchmarks/results_h100.json), reproducible via `modal run benchmarks/modal_gpu_bench.py --h100-only`). Full-matrix `512x512x512` BF16 -> F32 parity vs `torch.matmul` passes with **`max_abs_err = 0.000019` (`1.9e-5`)** on both `-arch=sm_90` and `-arch=sm_90a` native Hopper WGMMA:
+
+| Kernel (Shape) | Zero (`-arch=sm_90a`) | Same-GPU PyTorch / cuBLAS | Comparison |
+|---|---:|---:|---|
+| **`swiglu_bf16`** (`N=4,194,304`) | **2,306.25 GB/s** (`0.0109 ms`) | 1,387.01 GB/s (`0.0181 ms`) | **1.66x faster** than PyTorch eager |
+| **`swiglu` F32** (`N=4,194,304`) | **1,822.55 GB/s** (`0.0276 ms`) | 1,499.39 GB/s (`0.0336 ms`) | **1.22x faster** than PyTorch eager |
+| **`softmax_vec4` F32** (`4096x4096`) | **2,427.26 GB/s** (`0.0553 ms`) | 2,085.68 GB/s (`0.0644 ms`) | **1.16x faster** than `torch.softmax` |
+| **`add_rms` F32** (`4096x4096`) | **2,512.77 GB/s** (`0.0801 ms`) | *(fused 1-pass residual+RMSNorm)* | ~75% of H100 3.35 TB/s HBM3 peak |
+| **`gemm_wgmma_64x128`** (`2048^3` BF16->F32) | **293.21 TFLOPS** (`0.0586 ms`) | 488.95 TFLOPS (`0.0351 ms`) | **60.0% of cuBLAS** (**11.0x** vs v0.5 `gemm_wmma`) |
+| **`gemm_wgmma_64x128`** (`4096^3` BF16->F32) | **349.30 TFLOPS** (`0.3935 ms`) | 743.20 TFLOPS (`0.1849 ms`) | **47.0% of cuBLAS** (single-warpgroup `64x128` tile) |
+
+> **Honesty Note:** NVIDIA H100 numbers above are physically measured on silicon. AMD MI300X (`gfx942`), Apple M1–M4 (`metal3.1`), Vulkan 1.2 SPIR-V, and Blackwell B200 (`sm_100`) are verified under real vendor compilers in CI and await physical silicon runs (tracked in [Issue #2](https://github.com/Tbench-AI/zero/issues/2) and [benchmarks/README.md](benchmarks/README.md)). Pushing `gemm_wgmma` from ~47–60% to 80–90%+ of cuBLAS needs 2-warpgroup `128x256` tiles + TMA + L2 CTA swizzling (planned for v0.7.0).
 
 ---
 
@@ -17,18 +34,18 @@ Zero compiles the **verified GPU/CPU kernel and tensor runtime layer** that Pyth
 | **Rust** | Memory-safe systems code | CPU (compiled, no GC) | Ownership/borrow checker eliminates CPU races & UAF | Not built for GPU SIMT semantics (32- vs 64-lane subgroups, LDS budgets, divergent barriers, `NaN`/`exp` overflow proofs) |
 | **CUDA C++ / HIP** | Hand-written GPU kernels | Single vendor (NVIDIA or AMD) | Full hardware control & peak throughput | Unchecked bounds, silent warp-size portability bugs, divergent `__syncthreads()` deadlocks |
 | **OpenAI Triton** | High-level Python GPU DSL | GPU (JIT via LLVM) | Fast authoring & strong auto-scheduling | No static symbolic proof across all shapes, no replayable `.smt2` certificates |
-| **Tbench Zero (`.zero`)** | **Verified multi-vendor AI kernel AOT compiler** | **CUDA (`.cu`), AMD HIP (`.hip`), Apple Metal (`.metal`), Vulkan SPIR-V (`.comp`), CPU C11 (`.c`/`.h`)** | **Z3 SMT + outward-rounded `f32` proofs across all symbolic shapes; `float4`/64-bit BF16 `load4`/`store4`; Z3-proved 16x16x16 Tensor/Matrix Core `mma_tile16` (`wmma` / CDNA3 `mfma` / Metal `simdgroup_matrix`); PyTorch `torch.compile(fullgraph=True)` & Rust FFI; zero-dependency output** | Live H100/MI300X throughput tuning (WGMMA/TMA async pipelining) & full live silicon benchmark numbers are tracked in [LIMITATIONS.md](LIMITATIONS.md) & [Issue #2](https://github.com/Tbench-AI/zero/issues/2) |
+| **Tbench Zero (`.zero`)** | **Verified multi-vendor AI kernel AOT compiler** | **CUDA (`.cu`), AMD HIP (`.hip`), Apple Metal (`.metal`), Vulkan SPIR-V (`.comp`), CPU C11 (`.c`/`.h`)** | **Z3 SMT + outward-rounded `f32` proofs across all symbolic shapes; `float4`/64-bit BF16 `load4`/`store4`; Z3-proved `mma_tile16` & `mma_tile64x128` (Hopper `sm_90a` WGMMA + 3-stage `cp.async` / CDNA3 `mfma` / Metal `simdgroup_matrix`); full Stage-3 fixed-point self-hosting (`Gen2 == Gen3`); PyTorch `torch.compile(fullgraph=True)` & Rust FFI; zero-dependency output** | Physical H100 numbers published in [benchmarks/results_h100.json](benchmarks/results_h100.json); 2-warpgroup `128x256` TMA GEMM tuning & MI300X/B200/M3 physical silicon timings tracked in [LIMITATIONS.md](LIMITATIONS.md) & [Issue #2](https://github.com/Tbench-AI/zero/issues/2) |
 
 Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.comp`, `.c`, and `.h` files with **zero Python or Z3 runtime dependencies**, you keep 100% of the **PyTorch, vLLM, Rust, Go, and C++ ecosystems** and plug verified Zero kernels directly underneath them via `zero bind` (see [docs/INTEROP.md](docs/INTEROP.md)).
 
 ---
 
-## Six-Layer Multi-Vendor AI/ML Ecosystem (v0.5.0)
+## Six-Layer Multi-Vendor AI/ML Ecosystem (v0.6.0)
 
 | Layer | CLI / Module | What It Delivers |
 |---|---|---|
-| **1. `zero-core` Multi-Vendor Compiler** | `zero check --json`, `zero build`, `zero test`, `native/zeroc` | 6 hardware backends (`cuda:sm90`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`), aligned `float4` / 64-bit `bf16`/`fp16` coalesced `load4`/`store4`, Vulkan 1.2 `GL_KHR_shader_subgroup_arithmetic`, Z3-proved `mma_tile16` (`nvcuda::wmma` / AMD CDNA3 `__builtin_amdgcn_mfma` / Metal `simdgroup_float8x8`), contractive-affine loop bounds, and sub-second `--json` + `verify_ms` diagnostics |
-| **2. `zero-kernels` Verified LLM Library** | `kernels/*.zero` (14 kernels) | `add_rms`, `add_rms_bf16`, `gemm`, `gemm_bf16`, `gemm_wmma` (BF16 Tensor/Matrix Core), `softmax`, `softmax_vec4`, `log_softmax`, `swiglu`, `swiglu_bf16`, `rope`, `flash_attn`, `flash_attn_v2` (single-pass online-softmax causal), `adamw` — all formally verified across all 6 targets & differentially tested |
+| **1. `zero-core` Multi-Vendor Compiler** | `zero check --json`, `zero build`, `zero test`, `native/zeroc`, `compiler/zero_stage3.zero` | 6 hardware backends (`cuda:sm90`/`sm_90a`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`), aligned `float4` / 64-bit `bf16`/`fp16` coalesced `load4`/`store4`, Vulkan 1.2 `GL_KHR_shader_subgroup_arithmetic`, Z3-proved `mma_tile16` & `mma_tile64x128` (Hopper `wgmma.mma_async.m64n128k16` + 3-stage `cp.async.L2::128B` / AMD CDNA3 `mfma` / Metal `simdgroup_float8x8`), full Stage-3 fixed-point self-hosting (`Gen2 == Gen3`), and sub-second `--json` + `verify_ms` diagnostics |
+| **2. `zero-kernels` Verified LLM Library** | `kernels/*.zero` (15 kernels) | `add_rms`, `add_rms_bf16`, `gemm`, `gemm_bf16`, `gemm_wmma`, `gemm_wgmma_64x128` (Hopper WGMMA / CDNA3 MFMA 64x128), `softmax`, `softmax_vec4`, `log_softmax`, `swiglu`, `swiglu_bf16`, `rope`, `flash_attn`, `flash_attn_v2` (single-pass online-softmax causal), `adamw` — all formally verified across all 6 targets & differentially tested |
 | **3. PyTorch, Rust & Go Ecosystem Interop** | `tbench_zero.load_torch_op`, `bindings/rust/tbench-zero/`, `zero bind` | Drop-in zero-copy `torch.library.custom_op` + `register_fake` (`torch.compile(fullgraph=True)` tested in CI), offline-compiling zero-crate Rust FFI crate (`AlignedBuffer<T>` + `cargo test` in CI), and Go `cgo` bindings |
 | **4. `zero grad` + GIL-Free Tensor Runtime** | `zero grad <kernel.zero>`, `runtime/zero_tensor.{h,c}` | Symbolic reverse-mode autodiff emitting Z3-verifiable `.zero` backward kernels + 16-byte aligned zero-dependency C11 `f32`/`bf16`/`fp16` tensor runtime |
 | **5. `zero-dist` Heterogeneous GPU Pooling** | `zero plan`, `runtime/zero_dist.c`, `tbench_zero.dist` | Pools mixed NVIDIA + AMD + Apple + Vulkan clusters via capacity-weighted micro-batching, VRAM-bounded asymmetric pipeline partitioning, live multi-worker C11 TCP All-Reduce/Broadcast/Barrier, and DiLoCo outer Nesterov sync |
@@ -85,6 +102,7 @@ Every kernel below verifies across all 6 hardware targets and passes offline dif
 | [gemm.zero](kernels/gemm.zero) | `f32` | 16x16 shared/LDS tiled matrix multiply with proved backedge barrier |
 | [gemm_bf16.zero](kernels/gemm_bf16.zero) | `bf16` | `bf16` storage tiled GEMM with `f32` accumulation |
 | [gemm_wmma.zero](kernels/gemm_wmma.zero) | `bf16 -> f32` | Z3-proved 16x16x16 hardware Tensor/Matrix Core GEMM (`nvcuda::wmma` / CDNA3 `mfma` / Metal `simdgroup_matrix`) |
+| [gemm_wgmma_64x128.zero](kernels/gemm_wgmma_64x128.zero) | `bf16 -> f32` | Z3-proved 64x128x64 Hopper `sm_90a` native WGMMA + 3-stage `cp.async.L2::128B` / CDNA3 24 KiB LDS MFMA / Metal 3.1 GEMM (measured on H100) |
 | [softmax.zero](kernels/softmax.zero) | `f32` | Numerically stable 2-pass `block_max` + `exp` + `block_sum` row softmax |
 | [softmax_vec4.zero](kernels/softmax_vec4.zero) | `f32` | 128-bit `float4` coalesced `load4`/`store4` + `v4_max`/`v4_sum` row softmax |
 | [log_softmax.zero](kernels/log_softmax.zero) | `f32` | Log-sum-exp fused log-softmax with Z3-proved `log(denom > 0)` |
@@ -227,6 +245,6 @@ We do **not** publish synthetic or unmeasured GPU hardware speedups. Live H100/B
 
 ---
 
-## License
+## License & Trademarks
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE).
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for mandatory attribution and [TRADEMARKS.md](TRADEMARKS.md) for Tbench Inc. trademark rules.

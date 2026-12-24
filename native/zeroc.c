@@ -1,4 +1,7 @@
 /*
+ * Copyright 2026 Tbench Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * Tbench Zero — Stage-2 Standalone Native Compiler CLI (`zeroc`)
  * Zero Python dependency. Links libz3 dynamically at runtime, proves all 5 verification passes
  * (bounds, alignment, integer safety, barrier uniformity, shared-memory race freedom, and
@@ -34,7 +37,7 @@
 #define ZERO_MKDIR(p) mkdir((p), 0755)
 #endif
 
-#define ZEROC_VERSION "0.5.0-native"
+#define ZEROC_VERSION "0.6.0-native"
 
 static const zc_target_t ALL_TARGETS[] = {
     {"cuda:sm90",    "cuda",   "sm_90",         32, 1024, 49152},

@@ -1,4 +1,8 @@
 /*
+ * Copyright 2026 Tbench Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
  * Tbench Zero — Native C11 Formal Verifier (Direct libz3 SMT-LIB2 + Outward IEEE-754 f32 Intervals)
  * Full verification parity with Python verifier.py, with ZERO Python runtime:
  *   - Z1501: requires(...) satisfiability

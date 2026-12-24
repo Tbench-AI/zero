@@ -1,0 +1,227 @@
+{
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "cuda_version": "13.2",
+  "torch_version": "2.16.0+cu132",
+  "nvcc_version": "Build cuda_12.8.r12.8/compiler.35404655_0",
+  "parity_all_passed": true,
+  "parity_failures": [],
+  "parity": {
+    "gemm_wgmma_64x128_sm_90": {
+      "shape": "512x512x512",
+      "rc": 0,
+      "max_abs_err": 1.9e-05,
+      "mean_abs_err": 2e-06,
+      "passed": true
+    },
+    "gemm_wmma_sm_90": {
+      "shape": "512x512x512",
+      "rc": 0,
+      "max_abs_err": 1.9e-05,
+      "mean_abs_err": 2e-06,
+      "passed": true
+    },
+    "gemm_wgmma_64x128_sm_90a": {
+      "shape": "512x512x512",
+      "rc": 0,
+      "max_abs_err": 1.9e-05,
+      "mean_abs_err": 2e-06,
+      "passed": true
+    }
+  },
+  "zero_cuda_sm90": [
+    {
+      "device": "NVIDIA H100 80GB HBM3",
+      "cc": "9.0",
+      "vram_gb": 85.0
+    },
+    {
+      "kernel": "swiglu",
+      "shape": "N=4194304",
+      "median_ms": 0.0277,
+      "p95_ms": 0.0285,
+      "gb_s": 1818.34,
+      "tflops": 0.7576
+    },
+    {
+      "kernel": "add_rms",
+      "shape": "N=4096,D=4096",
+      "median_ms": 0.0803,
+      "p95_ms": 0.082,
+      "gb_s": 2508.76,
+      "tflops": 1.2543
+    },
+    {
+      "kernel": "softmax",
+      "shape": "N=4096,D=4096",
+      "median_ms": 0.0739,
+      "p95_ms": 0.0753,
+      "gb_s": 1817.29,
+      "tflops": 1.1358
+    },
+    {
+      "kernel": "gemm",
+      "shape": "M=1024,N=1024,K=1024",
+      "median_ms": 0.278,
+      "p95_ms": 0.2794,
+      "gb_s": 45.25,
+      "tflops": 7.7234
+    },
+    {
+      "kernel": "swiglu_bf16",
+      "shape": "N=4194304",
+      "median_ms": 0.0115,
+      "p95_ms": 0.0125,
+      "gb_s": 2196.74,
+      "tflops": 1.8306
+    },
+    {
+      "kernel": "softmax_vec4",
+      "shape": "N=4096,D=4096",
+      "median_ms": 0.056,
+      "p95_ms": 0.0575,
+      "gb_s": 2398.12,
+      "tflops": 1.4988
+    },
+    {
+      "kernel": "gemm_wmma",
+      "shape": "M=2048,N=2048,K=2048",
+      "median_ms": 0.6432,
+      "p95_ms": 0.6495,
+      "gb_s": 52.17,
+      "tflops": 26.7113
+    },
+    {
+      "kernel": "gemm_wgmma_64x128",
+      "shape": "M=2048,N=2048,K=2048",
+      "median_ms": 0.063,
+      "p95_ms": 0.0636,
+      "gb_s": 532.54,
+      "tflops": 272.6617
+    },
+    {
+      "kernel": "gemm_wgmma_64x128",
+      "shape": "M=4096,N=4096,K=4096",
+      "median_ms": 0.4145,
+      "p95_ms": 0.417,
+      "gb_s": 323.78,
+      "tflops": 331.5553
+    },
+    {
+      "kernel": "flash_attn_v2",
+      "shape": "S=1024,D=64",
+      "median_ms": 0.8108,
+      "p95_ms": 0.8122,
+      "gb_s": 1.29,
+      "tflops": 0.1655
+    }
+  ],
+  "zero_cuda_sm90a_wgmma": [
+    {
+      "device": "NVIDIA H100 80GB HBM3",
+      "cc": "9.0",
+      "vram_gb": 85.0
+    },
+    {
+      "kernel": "swiglu",
+      "shape": "N=4194304",
+      "median_ms": 0.0276,
+      "p95_ms": 0.0284,
+      "gb_s": 1822.55,
+      "tflops": 0.7594
+    },
+    {
+      "kernel": "add_rms",
+      "shape": "N=4096,D=4096",
+      "median_ms": 0.0801,
+      "p95_ms": 0.0818,
+      "gb_s": 2512.77,
+      "tflops": 1.2563
+    },
+    {
+      "kernel": "softmax",
+      "shape": "N=4096,D=4096",
+      "median_ms": 0.0733,
+      "p95_ms": 0.0743,
+      "gb_s": 1830.77,
+      "tflops": 1.1442
+    },
+    {
+      "kernel": "gemm",
+      "shape": "M=1024,N=1024,K=1024",
+      "median_ms": 0.2773,
+      "p95_ms": 0.2779,
+      "gb_s": 45.38,
+      "tflops": 7.7448
+    },
+    {
+      "kernel": "swiglu_bf16",
+      "shape": "N=4194304",
+      "median_ms": 0.0109,
+      "p95_ms": 0.0128,
+      "gb_s": 2306.25,
+      "tflops": 1.9219
+    },
+    {
+      "kernel": "softmax_vec4",
+      "shape": "N=4096,D=4096",
+      "median_ms": 0.0553,
+      "p95_ms": 0.056,
+      "gb_s": 2427.26,
+      "tflops": 1.517
+    },
+    {
+      "kernel": "gemm_wmma",
+      "shape": "M=2048,N=2048,K=2048",
+      "median_ms": 0.6436,
+      "p95_ms": 0.6486,
+      "gb_s": 52.14,
+      "tflops": 26.6954
+    },
+    {
+      "kernel": "gemm_wgmma_64x128",
+      "shape": "M=2048,N=2048,K=2048",
+      "median_ms": 0.0586,
+      "p95_ms": 0.059,
+      "gb_s": 572.68,
+      "tflops": 293.2119
+    },
+    {
+      "kernel": "gemm_wgmma_64x128",
+      "shape": "M=4096,N=4096,K=4096",
+      "median_ms": 0.3935,
+      "p95_ms": 0.3952,
+      "gb_s": 341.11,
+      "tflops": 349.2979
+    },
+    {
+      "kernel": "flash_attn_v2",
+      "shape": "S=1024,D=64",
+      "median_ms": 0.8036,
+      "p95_ms": 0.8041,
+      "gb_s": 1.3,
+      "tflops": 0.167
+    }
+  ],
+  "pytorch_cublas_same_gpu": {
+    "swiglu_f32_N4194304": {
+      "median_ms": 0.0336,
+      "gb_s": 1499.39
+    },
+    "swiglu_bf16_N4194304": {
+      "median_ms": 0.0181,
+      "gb_s": 1387.01
+    },
+    "softmax_f32_4096x4096": {
+      "median_ms": 0.0644,
+      "gb_s": 2085.68
+    },
+    "cublas_bf16_gemm_2048": {
+      "median_ms": 0.0351,
+      "tflops": 488.95
+    },
+    "cublas_bf16_gemm_4096": {
+      "median_ms": 0.1849,
+      "tflops": 743.2
+    }
+  }
+}

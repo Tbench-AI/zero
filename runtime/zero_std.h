@@ -1,3 +1,7 @@
+/*
+ * Copyright 2026 Tbench Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* Tbench Zero Native Standard Library: TCP Networking, HTTP/1.1, JSON, OS/FS & Z3 SMT FFI
  * Zero Python runtime, zero external dependencies, strict C11 (Apache-2.0).
  */

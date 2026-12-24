@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Automatic host binding generator (`zero bind`) for PyTorch, Rust, Go, and C."""
 
 from __future__ import annotations

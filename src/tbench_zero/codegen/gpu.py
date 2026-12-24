@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Standalone zero-dependency CUDA C++17 and AMD ROCm HIP C++17 code generator."""
 
 from __future__ import annotations
@@ -394,7 +396,7 @@ def _build_cuda_mma64x128_helpers() -> list[str]:
         "}",
         "__device__ __forceinline__ void zero_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {",
         '#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)',
-        '    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\\n" :: "r"(smem_addr), "l"(gmem_ptr));',
+        '    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\\n" :: "r"(smem_addr), "l"(gmem_ptr));',
         "#else",
         "    (void)smem_addr; (void)gmem_ptr;",
         "#endif",
@@ -453,11 +455,7 @@ def _build_cuda_mma64x128_helpers() -> list[str]:
         "    for (int64_t kt = 0; kt < num_k_tiles; ++kt) {",
         "        const uint32_t cur_stage = static_cast<uint32_t>(kt % 3);",
         "        if (lt < 128) {",
-        "            if (kt + 2 < num_k_tiles) {",
-        "                const uint32_t pf_stage = static_cast<uint32_t>((kt + 2) % 3);",
-        "                zero_cp_async_stage_64x128(smem_base + pf_stage * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt);",
-        '                asm volatile("cp.async.wait_group 2;\\n" ::);',
-        "            } else if (kt + 1 < num_k_tiles) {",
+        "            if (kt + 1 < num_k_tiles) {",
         '                asm volatile("cp.async.wait_group 1;\\n" ::);',
         "            } else {",
         '                asm volatile("cp.async.wait_group 0;\\n" ::);',
@@ -472,28 +470,32 @@ def _build_cuda_mma64x128_helpers() -> list[str]:
         "            for (int ks = 0; ks < 64; ks += 16) {",
         "                const uint64_t desc_a = zero_wgmma_desc_128b(sA_addr + static_cast<uint32_t>(ks * 2), 1u, 64u);",
         "                const uint64_t desc_b = zero_wgmma_desc_128b(sB_addr + static_cast<uint32_t>(ks * 128), 512u, 64u);",
-        "                const int scale_d = (kt == 0 && ks == 0) ? 0 : 1;",
         "                if constexpr (IS_BF16) {",
         "                    asm volatile(",
-        '                        "{\\n  .reg .pred p;\\n  setp.ne.b32 p, %66, 0;\\n"',
-        f'                        "  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {{{reg_list}}}, %64, %65, p, 1, 1, 0, 1;\\n}}\\n"',
+        f'                        "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {{{reg_list}}}, %64, %65, 1, 1, 1, 0, 1;\\n"',
         f'                        : {out_ops}',
-        '                        : "l"(desc_a), "l"(desc_b), "r"(scale_d)',
+        '                        : "l"(desc_a), "l"(desc_b)',
         "                    );",
         "                } else {",
         "                    asm volatile(",
-        '                        "{\\n  .reg .pred p;\\n  setp.ne.b32 p, %66, 0;\\n"',
-        f'                        "  wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 {{{reg_list}}}, %64, %65, p, 1, 1, 0, 1;\\n}}\\n"',
+        f'                        "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 {{{reg_list}}}, %64, %65, 1, 1, 1, 0, 1;\\n"',
         f'                        : {out_ops}',
-        '                        : "l"(desc_a), "l"(desc_b), "r"(scale_d)',
+        '                        : "l"(desc_a), "l"(desc_b)',
         "                    );",
         "                }",
         "            }",
         '            asm volatile("wgmma.commit_group.sync.aligned;\\n" ::: "memory");',
-        '            asm volatile("wgmma.wait_group.sync.aligned 0;\\n" ::: "memory");',
+        '            asm volatile("wgmma.wait_group.sync.aligned 1;\\n" ::: "memory");',
+        "            if (kt + 2 < num_k_tiles) {",
+        "                const uint32_t pf_stage = static_cast<uint32_t>((kt + 2) % 3);",
+        "                zero_cp_async_stage_64x128(smem_base + pf_stage * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt);",
+        "            }",
         "        }",
-        "        __syncthreads();",
         "    }",
+        "    if (lt < 128) {",
+        '        asm volatile("wgmma.wait_group.sync.aligned 0;\\n" ::: "memory");',
+        "    }",
+        "    __syncthreads();",
         "    if (lt < 128) {",
         "        const int warp_id = lt >> 5;",
         "        const int lane = lt & 31;",
@@ -1081,7 +1083,8 @@ def emit_gpu_source(
         )
 
     em = _GpuEmitter(kernel, target)
-    lines.append(f'extern "C" __global__ void zero_{kernel.name}({_param_sig(kernel, with_restrict=True)}) {{')
+    lb = " __launch_bounds__(128, 3)" if (is_cuda and kernel.uses_tile_mma64x128 and kernel.block_threads == 128) else ""
+    lines.append(f'extern "C" __global__{lb} void zero_{kernel.name}({_param_sig(kernel, with_restrict=True)}) {{')
     if is_cuda and kernel.uses_tile_mma64x128:
         lines.append("    extern __shared__ uint8_t _zero_dyn_smem[];")
     for sh in kernel.shared_allocs:

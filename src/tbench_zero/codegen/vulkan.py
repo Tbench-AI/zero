@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Standalone Vulkan GLSL 4.50 -> SPIR-V compute shader generator (.comp)."""
 
 from __future__ import annotations

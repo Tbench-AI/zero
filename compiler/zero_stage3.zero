@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 # Tbench Zero Stage-3 Full Self-Hosting Compiler (`compiler/zero_stage3.zero`)
 # Written 100% in Tbench Zero. Compiled natively by `zeroc` with ZERO Python runtime.
 #
@@ -1827,7 +1829,7 @@ fn s3_emit_cuda_mma64(out: StrBuf):
     buf_push_str(out, "    return (static_cast<uint64_t>((smem_addr >> 4) & 0x3FFFu)) | (static_cast<uint64_t>(lbo_div16 & 0x3FFFu) << 16) | (static_cast<uint64_t>(sbo_div16 & 0x3FFFu) << 32) | (1ULL << 62);\n}\n")
     buf_push_str(out, "__device__ __forceinline__ void zero_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {\n")
     buf_push_str(out, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n")
-    buf_push_str(out, "    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(smem_addr), \"l\"(gmem_ptr));\n#else\n    (void)smem_addr; (void)gmem_ptr;\n#endif\n}\n")
+    buf_push_str(out, "    asm volatile(\"cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\\n\" :: \"r\"(smem_addr), \"l\"(gmem_ptr));\n#else\n    (void)smem_addr; (void)gmem_ptr;\n#endif\n}\n")
     buf_push_str(out, "__device__ __forceinline__ void zero_cp_async_stage_64x128(uint32_t stage_smem_addr, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int64_t row0, int64_t col0, int64_t k_base, int64_t K, uint64_t N, int lt) {\n")
     buf_push_str(out, "    const int c = lt & 7, r0 = lt >> 3;\n    const uint32_t sA_base = stage_smem_addr, sB_base = stage_smem_addr + 8192u;\n")
     buf_push_str(out, "    #pragma unroll\n    for (int u = 0; u < 4; ++u) { const int r = r0 + u * 16, pc = c ^ (r & 7); zero_cp_async_cg_16(sA_base + static_cast<uint32_t>(((r << 3) | pc) << 4), A + static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(k_base + (c << 3))); }\n")
@@ -1842,13 +1844,12 @@ fn s3_emit_cuda_mma64(out: StrBuf):
     buf_push_str(out, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)\n")
     buf_push_str(out, "    float d[64];\n    #pragma unroll\n    for (int i = 0; i < 64; ++i) d[i] = 0.0f;\n")
     buf_push_str(out, "    for (int64_t kt = 0; kt < num_k_tiles; ++kt) {\n        const uint32_t cur_stage = static_cast<uint32_t>(kt % 3);\n")
-    buf_push_str(out, "        if (lt < 128) { if (kt + 2 < num_k_tiles) { zero_cp_async_stage_64x128(smem_base + static_cast<uint32_t>((kt + 2) % 3) * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt); asm volatile(\"cp.async.wait_group 2;\\n\" ::); } else if (kt + 1 < num_k_tiles) { asm volatile(\"cp.async.wait_group 1;\\n\" ::); } else { asm volatile(\"cp.async.wait_group 0;\\n\" ::); } }\n")
+    buf_push_str(out, "        if (lt < 128) { if (kt + 1 < num_k_tiles) { asm volatile(\"cp.async.wait_group 1;\\n\" ::); } else { asm volatile(\"cp.async.wait_group 0;\\n\" ::); } }\n")
     buf_push_str(out, "        __syncthreads();\n        if (lt < 128) {\n            const uint32_t sA_addr = smem_base + cur_stage * STAGE_BYTES, sB_addr = sA_addr + 8192u;\n")
     buf_push_str(out, "            asm volatile(\"wgmma.fence.sync.aligned;\\n\" ::: \"memory\");\n            #pragma unroll\n            for (int ks = 0; ks < 64; ks += 16) {\n")
     buf_push_str(out, "                const uint64_t desc_a = zero_wgmma_desc_128b(sA_addr + static_cast<uint32_t>(ks * 2), 1u, 64u);\n")
     buf_push_str(out, "                const uint64_t desc_b = zero_wgmma_desc_128b(sB_addr + static_cast<uint32_t>(ks * 128), 512u, 64u);\n")
-    buf_push_str(out, "                const int scale_d = (kt == 0 && ks == 0) ? 0 : 1;\n")
-    buf_push_str(out, "                asm volatile(\"{\\n  .reg .pred p;\\n  setp.ne.b32 p, %66, 0;\\n  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {")
+    buf_push_str(out, "                asm volatile(\"wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {")
     var wi: i64 = 0
     while wi < 64:
         if wi > 0:
@@ -1856,7 +1857,7 @@ fn s3_emit_cuda_mma64(out: StrBuf):
         buf_push_str(out, "%")
         buf_push_i64(out, wi)
         wi = wi + 1
-    buf_push_str(out, "}, %64, %65, p, 1, 1, 0, 1;\\n}\\n\"\n                    : ")
+    buf_push_str(out, "}, %64, %65, 1, 1, 1, 0, 1;\\n\"\n                    : ")
     wi = 0
     while wi < 64:
         if wi > 0:
@@ -1865,8 +1866,8 @@ fn s3_emit_cuda_mma64(out: StrBuf):
         buf_push_i64(out, wi)
         buf_push_str(out, "])")
         wi = wi + 1
-    buf_push_str(out, "\n                    : \"l\"(desc_a), \"l\"(desc_b), \"r\"(scale_d));\n            }\n")
-    buf_push_str(out, "            asm volatile(\"wgmma.commit_group.sync.aligned;\\n\" ::: \"memory\");\n            asm volatile(\"wgmma.wait_group.sync.aligned 0;\\n\" ::: \"memory\");\n        }\n        __syncthreads();\n    }\n")
+    buf_push_str(out, "\n                    : \"l\"(desc_a), \"l\"(desc_b));\n            }\n")
+    buf_push_str(out, "            asm volatile(\"wgmma.commit_group.sync.aligned;\\n\" ::: \"memory\");\n            asm volatile(\"wgmma.wait_group.sync.aligned 1;\\n\" ::: \"memory\");\n            if (kt + 2 < num_k_tiles) { zero_cp_async_stage_64x128(smem_base + static_cast<uint32_t>((kt + 2) % 3) * STAGE_BYTES, A, B, row0, col0, (kt + 2) * 64, K, N, lt); }\n        }\n    }\n    if (lt < 128) { asm volatile(\"wgmma.wait_group.sync.aligned 0;\\n\" ::: \"memory\"); }\n    __syncthreads();\n")
     buf_push_str(out, "    if (lt < 128) { const int w = lt >> 5, ln = lt & 31, g = ln >> 2, l = ln & 3; const int64_t r0 = row0 + w * 16 + g, r1 = r0 + 8; for (int j = 0; j < 16; ++j) { const int64_t c0 = col0 + j * 8 + l * 2; *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r0) * N + static_cast<uint64_t>(c0)) = make_float2(d[4*j], d[4*j+1]); *reinterpret_cast<float2*>(C + static_cast<uint64_t>(r1) * N + static_cast<uint64_t>(c0)) = make_float2(d[4*j+2], d[4*j+3]); } }\n")
     buf_push_str(out, "#else\n    float acc[2][8][4];\n    for (int mi = 0; mi < 2; ++mi) for (int nj = 0; nj < 8; ++nj) for (int e = 0; e < 4; ++e) acc[mi][nj][e] = 0.0f;\n")
     buf_push_str(out, "    const int warp_id = lt >> 5, lane = lt & 31, wm = warp_id >> 1, wn = warp_id & 1;\n")

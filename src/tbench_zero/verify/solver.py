@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Z3 SMT solver wrapper with fail-closed presence checks and deterministic witness shrinking."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Typed structured IR for Tbench Zero GPU kernels."""
 
 from __future__ import annotations

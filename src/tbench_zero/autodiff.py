@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Verified reverse-mode automatic differentiation (`zero grad`) from forward `.zero` to backward `.zero`.
 
 Differentiates elementwise / fused pointwise `.zero` kernels symbolically into standalone

@@ -62,7 +62,7 @@ def _run(cmd: list[str] | str, *, shell: bool = False, env: dict | None = None) 
     return p.stdout
 
 
-@APP.function(image=CUDA_IMAGE, cpu=4, timeout=300)
+@APP.function(image=CUDA_IMAGE, cpu=4, timeout=600)
 def verify_stage2_stage3_linux() -> dict:
     """Cheap CPU-only Linux verification of Stage-2 zeroc, Stage-3 Gen2==Gen3, and nvcc sm_90/sm_90a/sm_100."""
     import os
@@ -238,6 +238,7 @@ def run_h100_benchmarks() -> dict:
 
     # 2. Build shared libraries for full-matrix PyTorch parity verification (both sm_90 and sm_90a WGMMA)
     parity_results: dict[str, dict] = {}
+    parity_failures: list[str] = []
     for arch in ("sm_90", "sm_90a"):
         so_path = str(out_dir / f"libzero_{arch}.so")
         _run(
@@ -279,23 +280,50 @@ def run_h100_benchmarks() -> dict:
         c_zero = torch.empty((M, N), device="cuda", dtype=torch.float32)
         rc = fn_wgmma(M, N, K, a.data_ptr(), b.data_ptr(), c_zero.data_ptr(), 0)
         torch.cuda.synchronize()
-        if rc != 0:
-            raise RuntimeError(f"zero_launch_gemm_wgmma_64x128 ({arch}) returned rc={rc}")
         c_ref = torch.matmul(a.float(), b.float())
         diff = (c_zero - c_ref).abs()
         max_err = float(diff.max().item())
         mean_err = float(diff.mean().item())
-        parity_results[f"gemm_wgmma_64x128_{arch}"] = {
+        passed = (rc == 0) and (max_err < 1e-2)
+        entry: dict = {
             "shape": f"{M}x{N}x{K}",
+            "rc": int(rc),
             "max_abs_err": round(max_err, 6),
             "mean_abs_err": round(mean_err, 6),
-            "passed": max_err < 1e-2,
+            "passed": passed,
         }
-        if max_err >= 1e-2:
-            raise RuntimeError(
-                f"PARITY FAIL for gemm_wgmma_64x128 ({arch}): max_abs_err={max_err}, mean_abs_err={mean_err}\n"
-                f"c_zero[:4,:4]=\n{c_zero[:4,:4]}\nc_ref[:4,:4]=\n{c_ref[:4,:4]}"
-            )
+        if not passed:
+            entry["c_zero_4x4"] = [[round(float(v), 5) for v in row] for row in c_zero[:4, :4].cpu().tolist()]
+            entry["c_ref_4x4"] = [[round(float(v), 5) for v in row] for row in c_ref[:4, :4].cpu().tolist()]
+            parity_failures.append(f"{arch}: rc={rc}, max_abs_err={max_err:.6f}")
+        parity_results[f"gemm_wgmma_64x128_{arch}"] = entry
+
+        # Also check gemm_wmma (mma_tile16) full-matrix parity on sm_90
+        if arch == "sm_90":
+            fn_wmma = lib.zero_launch_gemm_wmma
+            fn_wmma.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            fn_wmma.restype = ctypes.c_int
+            c_wmma = torch.empty((M, N), device="cuda", dtype=torch.float32)
+            rc_w = fn_wmma(M, N, K, a.data_ptr(), b.data_ptr(), c_wmma.data_ptr(), 0)
+            torch.cuda.synchronize()
+            diff_w = (c_wmma - c_ref).abs()
+            max_err_w = float(diff_w.max().item())
+            mean_err_w = float(diff_w.mean().item())
+            parity_results["gemm_wmma_sm_90"] = {
+                "shape": f"{M}x{N}x{K}",
+                "rc": int(rc_w),
+                "max_abs_err": round(max_err_w, 6),
+                "mean_abs_err": round(mean_err_w, 6),
+                "passed": (rc_w == 0) and (max_err_w < 1e-2),
+            }
 
     # 3. Compile & run cuda_bench under BOTH -arch=sm_90 (mma.sync) and -arch=sm_90a (Hopper WGMMA)
     bench_outputs: dict[str, list[dict]] = {}
@@ -376,27 +404,36 @@ def run_h100_benchmarks() -> dict:
         }
 
     nvcc_ver = _run(["nvcc", "--version"]).strip().splitlines()[-1]
-    return {
-        "gpu_name": torch.cuda.get_device_name(0),
-        "cuda_version": torch.version.cuda,
-        "torch_version": torch.__version__,
-        "nvcc_version": nvcc_ver,
+    payload = {
+        "gpu_name": str(torch.cuda.get_device_name(0)),
+        "cuda_version": str(torch.version.cuda),
+        "torch_version": str(torch.__version__),
+        "nvcc_version": str(nvcc_ver),
+        "parity_all_passed": len(parity_failures) == 0,
+        "parity_failures": parity_failures,
         "parity": parity_results,
         "zero_cuda_sm90": bench_outputs["sm_90"],
         "zero_cuda_sm90a_wgmma": bench_outputs["sm_90a"],
         "pytorch_cublas_same_gpu": pt_results,
     }
+    encoded = json.dumps(payload, indent=2)
+    print(encoded, flush=True)
+    return encoded
 
 
 @APP.local_entrypoint()
-def main(verify_only: bool = False) -> None:
-    v = verify_stage2_stage3_linux.remote()
-    print("=== LINUX STAGE-2 / STAGE-3 / NVCC VERIFY ===")
-    print(json.dumps(v, indent=2))
-    if verify_only:
-        return
-    res = run_h100_benchmarks.remote()
+def main(verify_only: bool = False, h100_only: bool = False) -> None:
+    if not h100_only:
+        v = verify_stage2_stage3_linux.remote()
+        print("=== LINUX STAGE-2 / STAGE-3 / NVCC VERIFY ===")
+        print(json.dumps(v, indent=2))
+        if verify_only:
+            return
+    res_json = run_h100_benchmarks.remote()
+    res = json.loads(res_json) if isinstance(res_json, str) else res_json
     out_file = REPO_ROOT / "benchmarks" / "results_h100.json"
     out_file.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
     print("=== PHYSICAL H100 BENCHMARK RESULTS ===")
     print(json.dumps(res, indent=2))
+    if not res.get("parity_all_passed", False):
+        raise SystemExit(f"H100 parity check failed: {res.get('parity_failures')}")

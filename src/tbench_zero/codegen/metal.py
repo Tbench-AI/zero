@@ -1,3 +1,5 @@
+# Copyright 2026 Tbench Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Standalone Apple Silicon Metal Shading Language (MSL 3.1) code generator."""
 
 from __future__ import annotations
