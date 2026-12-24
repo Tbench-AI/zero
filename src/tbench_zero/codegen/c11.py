@@ -332,13 +332,13 @@ class _C11Emitter:
                 tc = self.tensors[st.c_tensor]
                 n_dim_c = _dim_c(tc.shape[1])
                 dec_fn = "zero_bf16_to_f32" if ta.dtype == "bf16" else "zero_fp16_to_f32"
-                out.append(f"{indent}{{ /* verified 16x16x16 hardware-equivalent tile matmul */")
+                out.append(f"{indent}{{ /* verified {st.tile_m}x{st.tile_n}x{st.tile_k} hardware-equivalent tile matmul */")
                 out.append(f"{indent}    const int64_t _mr0 = {self.expr(st.row0, thread_ctx=False)};")
                 out.append(f"{indent}    const int64_t _mc0 = {self.expr(st.col0, thread_ctx=False)};")
                 out.append(f"{indent}    const int64_t _mk = {self.expr(st.k_dim, thread_ctx=False)};")
                 out.append(f"{indent}    const uint64_t _mn = {n_dim_c};")
-                out.append(f"{indent}    for (int64_t _ri = 0; _ri < 16; ++_ri) {{")
-                out.append(f"{indent}        for (int64_t _cj = 0; _cj < 16; ++_cj) {{")
+                out.append(f"{indent}    for (int64_t _ri = 0; _ri < {st.tile_m}; ++_ri) {{")
+                out.append(f"{indent}        for (int64_t _cj = 0; _cj < {st.tile_n}; ++_cj) {{")
                 out.append(f"{indent}            float _acc = 0.0f;")
                 out.append(f"{indent}            for (int64_t _kk = 0; _kk < _mk; ++_kk) {{")
                 out.append(f"{indent}                const float _av = {dec_fn}({st.a_tensor}[(uint64_t)(_mr0 + _ri) * (uint64_t)_mk + (uint64_t)_kk]);")

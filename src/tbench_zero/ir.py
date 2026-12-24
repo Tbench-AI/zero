@@ -295,8 +295,9 @@ class SyncThreadsStmt(Stmt):
 
 @dataclass(frozen=True)
 class TileMmaStmt(Stmt):
-    """Verified 16x16x16 hardware Tensor/Matrix Core tile multiply-accumulate:
-    C[row0:row0+16, col0:col0+16] = sum_{k=0..k_dim-1} A[row0:row0+16, k] * B[k, col0:col0+16]
+    """Verified hardware Tensor/Matrix Core tile multiply-accumulate:
+    C[row0:row0+tile_m, col0:col0+tile_n] = sum_{k=0..k_dim-1} A[row0:row0+tile_m, k] * B[k, col0:col0+tile_n]
+    Supports `mma_tile16` (16x16x16) and `mma_tile64x128` (64x128x64 Hopper WGMMA / cp.async+mma / CDNA3 MFMA).
     """
     c_tensor: str
     a_tensor: str
@@ -304,6 +305,9 @@ class TileMmaStmt(Stmt):
     row0: Expr
     col0: Expr
     k_dim: Expr
+    tile_m: int = 16
+    tile_n: int = 16
+    tile_k: int = 16
 
 
 @dataclass(frozen=True)
@@ -337,6 +341,11 @@ class KernelIR:
     uses_block_sum: bool = False
     uses_block_max: bool = False
     uses_tile_mma: bool = False
+    uses_tile_mma64x128: bool = False
+
+    @property
+    def uses_any_mma(self) -> bool:
+        return self.uses_tile_mma or self.uses_tile_mma64x128
 
     @property
     def uses_block_reduce(self) -> bool:
@@ -470,8 +479,9 @@ def pretty_print_kernel(k: KernelIR) -> str:
             elif isinstance(st, SyncThreadsStmt):
                 lines.append(f"{indent}barrier.workgroup()")
             elif isinstance(st, TileMmaStmt):
+                tag = "mma.tile64x128" if st.tile_m == 64 else "mma.tile16"
                 lines.append(
-                    f"{indent}mma.tile16 {st.c_tensor} = {st.a_tensor} @ {st.b_tensor} "
+                    f"{indent}{tag} {st.c_tensor} = {st.a_tensor} @ {st.b_tensor} "
                     f"(row0={format_expr(st.row0)}, col0={format_expr(st.col0)}, K={format_expr(st.k_dim)})"
                 )
             elif isinstance(st, ForStmt):

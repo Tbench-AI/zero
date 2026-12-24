@@ -833,7 +833,15 @@ def verify_kernel(
         )
     else:
         reduction_scratch_bytes = 0
-    total_shared_bytes = user_shared_bytes + reduction_scratch_bytes
+    mma_scratch_bytes = 0
+    if kernel.uses_tile_mma and target.backend == "metal":
+        mma_scratch_bytes += 3072
+    if kernel.uses_tile_mma64x128:
+        if target.backend == "hip":
+            mma_scratch_bytes += 24576
+        elif target.backend == "metal":
+            mma_scratch_bytes += 12288
+    total_shared_bytes = user_shared_bytes + reduction_scratch_bytes + mma_scratch_bytes
     if total_shared_bytes > target.static_shared_limit:
         shared_bounds_ok = False
         diagnostics.append(
@@ -843,7 +851,7 @@ def verify_kernel(
                 message="Static shared-memory / LDS budget exceeded.",
                 span=kernel.shared_allocs[-1].span if kernel.shared_allocs else kernel.span,
                 details={
-                    "requested": f"{total_shared_bytes:,} bytes (user={user_shared_bytes:,}, reduction_scratch={reduction_scratch_bytes:,})",
+                    "requested": f"{total_shared_bytes:,} bytes (user={user_shared_bytes:,}, reduction_scratch={reduction_scratch_bytes:,}, mma_scratch={mma_scratch_bytes:,})",
                     "permitted": f"{target.static_shared_limit:,} bytes",
                     "excess": f"{total_shared_bytes - target.static_shared_limit:,} bytes",
                     "target_profile": target.id,
@@ -2141,22 +2149,42 @@ def verify_kernel(
             elif isinstance(st, TileMmaStmt):
                 nonlocal global_bounds_ok, numeric_ok, used_vector_ops
                 used_vector_ops = True
-                _check_barrier_uniformity(st.span, non_uniform_conds, non_uniform_loops, cur_assign_map, "mma_tile16")
-                _check_phase_races(current_phase, label="before_mma_tile16")
+                tm, tn, tk = st.tile_m, st.tile_n, st.tile_k
+                mma_name = "mma_tile64x128" if tm == 64 else "mma_tile16"
+                _check_barrier_uniformity(st.span, non_uniform_conds, non_uniform_loops, cur_assign_map, mma_name)
+                if not (_expr_is_uniform(st.row0, cur_uniform_vars) and _expr_is_uniform(st.col0, cur_uniform_vars) and _expr_is_uniform(st.k_dim, cur_uniform_vars)):
+                    nonlocal uniformity_ok
+                    uniformity_ok = False
+                    diagnostics.append(
+                        Diagnostic(
+                            code="Z1401",
+                            category="synchronization",
+                            message=f"`{mma_name}` coordinates (`row0`, `col0`, `K`) must be workgroup-uniform.",
+                            span=st.span,
+                            help="Compute `row0`/`col0` from `bid(...)` and uniform dimensions rather than `tid(...)`.",
+                        )
+                    )
+                _check_phase_races(current_phase, label=f"before_{mma_name}")
                 current_phase = []
-                if kernel.block_threads < target.subgroup_width or (kernel.block_threads % target.subgroup_width != 0):
+                min_threads = 128 if tm == 64 else target.subgroup_width
+                req_mult = 128 if tm == 64 else target.subgroup_width
+                if kernel.block_threads < min_threads or (kernel.block_threads % req_mult != 0):
                     global_bounds_ok = False
                     diagnostics.append(
                         Diagnostic(
                             code="Z1501",
                             category="resources",
                             message=(
-                                f"`mma_tile16` requires block size to be a positive multiple of target subgroup width "
-                                f"{target.subgroup_width} (got {kernel.block_threads} for `{target.id}`)."
+                                f"`{mma_name}` requires block size to be a positive multiple of {req_mult} "
+                                f"(got {kernel.block_threads} for `{target.id}`)."
                             ),
                             span=st.span,
-                            details={"block_threads": kernel.block_threads, "subgroup_width": target.subgroup_width},
-                            help="Use `block=(64,)` (or any multiple of 64) so both 32-lane CUDA/Metal and 64-lane AMD CDNA3 wavefronts execute cleanly.",
+                            details={"block_threads": kernel.block_threads, "required_multiple": req_mult},
+                            help=(
+                                "Use `block=(128,)` (1 Hopper warpgroup / 2 AMD Wave64s / 4 Apple SIMDgroups)."
+                                if tm == 64
+                                else "Use `block=(64,)` (or any multiple of 64) so both 32-lane CUDA/Metal and 64-lane AMD CDNA3 wavefronts execute cleanly."
+                            ),
                         )
                     )
                 _check_int_expr_safety(st.row0, path_z3, tracked_ints, cur_int_env)
@@ -2176,19 +2204,19 @@ def verify_kernel(
                 n_b = _dim_z3(z3, tb.shape[1], dim_vars)
                 mma_checks = [
                     ("row0_ge_0", row0_z < 0, "row0 may be negative"),
-                    ("row0_in_C", row0_z + 16 > m_c, "row0 + 16 may exceed C rows"),
-                    ("row0_in_A", row0_z + 16 > m_a, "row0 + 16 may exceed A rows"),
+                    ("row0_in_C", row0_z + tm > m_c, f"row0 + {tm} may exceed C rows"),
+                    ("row0_in_A", row0_z + tm > m_a, f"row0 + {tm} may exceed A rows"),
                     ("col0_ge_0", col0_z < 0, "col0 may be negative"),
-                    ("col0_in_C", col0_z + 16 > n_c, "col0 + 16 may exceed C cols"),
-                    ("col0_in_B", col0_z + 16 > n_b, "col0 + 16 may exceed B cols"),
+                    ("col0_in_C", col0_z + tn > n_c, f"col0 + {tn} may exceed C cols"),
+                    ("col0_in_B", col0_z + tn > n_b, f"col0 + {tn} may exceed B cols"),
                     ("k_pos", k_z <= 0, "K must be > 0"),
                     ("k_in_A", k_z > k_a, "K may exceed A cols"),
                     ("k_in_B", k_z > k_b, "K may exceed B rows"),
-                    ("k_mod16", (k_z % 16) != 0, "K must be a multiple of 16 for 16x16x16 Tensor/Matrix Cores"),
-                    ("n_mod16", (n_c % 16) != 0, "N must be a multiple of 16 for 16x16x16 Tensor/Matrix Cores"),
-                    ("m_mod16", (m_c % 16) != 0, "M must be a multiple of 16 for 16x16x16 Tensor/Matrix Cores"),
-                    ("row0_mod16", (row0_z % 16) != 0, "row0 must be a multiple of 16"),
-                    ("col0_mod16", (col0_z % 16) != 0, "col0 must be a multiple of 16"),
+                    ("k_mod", (k_z % tk) != 0, f"K must be a multiple of {tk} for {tm}x{tn}x{tk} Tensor/Matrix Cores"),
+                    ("n_mod", (n_c % tn) != 0, f"N must be a multiple of {tn} for {tm}x{tn}x{tk} Tensor/Matrix Cores"),
+                    ("m_mod", (m_c % tm) != 0, f"M must be a multiple of {tm} for {tm}x{tn}x{tk} Tensor/Matrix Cores"),
+                    ("row0_mod", (row0_z % tm) != 0, f"row0 must be a multiple of {tm}"),
+                    ("col0_mod", (col0_z % tn) != 0, f"col0 must be a multiple of {tn}"),
                 ]
                 for cname, bad_cond, msg in mma_checks:
                     qname = _next_q(f"mma_{cname}")
@@ -2208,10 +2236,10 @@ def verify_kernel(
                             Diagnostic(
                                 code="Z1502",
                                 category="bounds",
-                                message=f"`mma_tile16` precondition failed: {msg}.",
+                                message=f"`{mma_name}` precondition failed: {msg}.",
                                 span=st.span,
                                 counterexample=wit_m,
-                                help="Add `requires(M % 16 == 0 and N % 16 == 0 and K % 16 == 0)` and valid tile coordinates.",
+                                help=f"Add `requires(M % {tm} == 0 and N % {tn} == 0 and K % {tk} == 0)` and valid tile coordinates.",
                             )
                         )
                         break
@@ -2222,7 +2250,7 @@ def verify_kernel(
                         Diagnostic(
                             code="Z1302",
                             category="numerics",
-                            message=f"`mma_tile16` inputs `{st.a_tensor}` and `{st.b_tensor}` require `bounded(...)` assumptions to prove overflow-free FP32 accumulation.",
+                            message=f"`{mma_name}` inputs `{st.a_tensor}` and `{st.b_tensor}` require `bounded(...)` assumptions to prove overflow-free FP32 accumulation.",
                             span=st.span,
                             help=f"Add `requires(bounded({st.a_tensor}, 64.0) and bounded({st.b_tensor}, 64.0))`.",
                         )
@@ -2244,7 +2272,7 @@ def verify_kernel(
                             Diagnostic(
                                 code="Z1302",
                                 category="numerics",
-                                message="`mma_tile16` K dimension is unbounded (> 65536); add an upper bound `requires(K <= 16384)` to prove finite FP32 accumulation.",
+                                message=f"`{mma_name}` K dimension is unbounded (> 65536); add an upper bound `requires(K <= 16384)` to prove finite FP32 accumulation.",
                                 span=st.span,
                                 counterexample=wit_k,
                             )
@@ -2257,7 +2285,7 @@ def verify_kernel(
                                 Diagnostic(
                                     code="Z1302",
                                     category="numerics",
-                                    message="`mma_tile16` worst-case FP32 dot product may overflow IEEE-754 binary32.",
+                                    message=f"`{mma_name}` worst-case FP32 dot product may overflow IEEE-754 binary32.",
                                     span=st.span,
                                 )
                             )

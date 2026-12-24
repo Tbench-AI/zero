@@ -138,6 +138,7 @@ class _KernelLowerer:
         self.uses_block_sum: bool = False
         self.uses_block_max: bool = False
         self.uses_tile_mma: bool = False
+        self.uses_tile_mma64x128: bool = False
         self.grid_rank: int = 1
         self.block_rank: int = 1
 
@@ -627,33 +628,37 @@ class _KernelLowerer:
                         raise _err("Z0044", f"`store4` value must be `vec4_f32`, got `{val.ty}`.", cargs[-1], self.filename)
                     stmts.append(Store4Stmt(span=sp, tensor=tp.name, indices=tuple(idxs), value=val))
                     continue
-                if fn == "mma_tile16":
+                if fn in ("mma_tile16", "mma_tile64x128"):
+                    tm, tn, tk = (64, 128, 64) if fn == "mma_tile64x128" else (16, 16, 16)
                     if len(cargs) != 6:
                         raise _err(
                             "Z0044",
-                            "`mma_tile16(C, A, B, row0, col0, K)` requires 6 arguments: output tensor C, input tensors A and B, row0, col0, and K.",
+                            f"`{fn}(C, A, B, row0, col0, K)` requires 6 arguments: output tensor C, input tensors A and B, row0, col0, and K.",
                             node,
                             self.filename,
                         )
                     for idx_a, label in ((0, "C"), (1, "A"), (2, "B")):
                         if not isinstance(cargs[idx_a], ast.Name) or cargs[idx_a].id not in self.tensors:
-                            raise _err("Z0044", f"`mma_tile16` argument `{label}` must be a tensor parameter.", cargs[idx_a], self.filename)
+                            raise _err("Z0044", f"`{fn}` argument `{label}` must be a tensor parameter.", cargs[idx_a], self.filename)
                     tc = self.tensors[cargs[0].id]
                     ta = self.tensors[cargs[1].id]
                     tb = self.tensors[cargs[2].id]
                     if tc.access != "Out" or tc.dtype != "f32" or tc.rank != 2:
-                        raise _err("Z0044", f"`mma_tile16` output `{tc.name}` must be `Out[f32, M, N]`.", cargs[0], self.filename)
+                        raise _err("Z0044", f"`{fn}` output `{tc.name}` must be `Out[f32, M, N]`.", cargs[0], self.filename)
                     if ta.access != "In" or ta.dtype not in ("bf16", "fp16") or ta.rank != 2:
-                        raise _err("Z0044", f"`mma_tile16` input `{ta.name}` must be `In[bf16|fp16, M, K]`.", cargs[1], self.filename)
+                        raise _err("Z0044", f"`{fn}` input `{ta.name}` must be `In[bf16|fp16, M, K]`.", cargs[1], self.filename)
                     if tb.access != "In" or tb.dtype != ta.dtype or tb.rank != 2:
-                        raise _err("Z0044", f"`mma_tile16` input `{tb.name}` must be `In[{ta.dtype}, K, N]`.", cargs[2], self.filename)
+                        raise _err("Z0044", f"`{fn}` input `{tb.name}` must be `In[{ta.dtype}, K, N]`.", cargs[2], self.filename)
                     row0_e = self._lower_expr(cargs[3])
                     col0_e = self._lower_expr(cargs[4])
                     k_e = self._lower_expr(cargs[5])
                     for arg_e, raw_a, nm in ((row0_e, cargs[3], "row0"), (col0_e, cargs[4], "col0"), (k_e, cargs[5], "K")):
                         if not _is_int_ty(arg_e.ty):
-                            raise _err("Z0044", f"`mma_tile16` `{nm}` must be integer, got `{arg_e.ty}`.", raw_a, self.filename)
-                    self.uses_tile_mma = True
+                            raise _err("Z0044", f"`{fn}` `{nm}` must be integer, got `{arg_e.ty}`.", raw_a, self.filename)
+                    if fn == "mma_tile64x128":
+                        self.uses_tile_mma64x128 = True
+                    else:
+                        self.uses_tile_mma = True
                     stmts.append(
                         TileMmaStmt(
                             span=sp,
@@ -663,6 +668,9 @@ class _KernelLowerer:
                             row0=row0_e,
                             col0=col0_e,
                             k_dim=k_e,
+                            tile_m=tm,
+                            tile_n=tn,
+                            tile_k=tk,
                         )
                     )
                     continue
@@ -801,6 +809,7 @@ class _KernelLowerer:
             uses_block_sum=self.uses_block_sum,
             uses_block_max=self.uses_block_max,
             uses_tile_mma=self.uses_tile_mma,
+            uses_tile_mma64x128=self.uses_tile_mma64x128,
         )
 
 

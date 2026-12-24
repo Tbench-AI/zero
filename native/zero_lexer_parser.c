@@ -348,11 +348,11 @@ static bool tokenize(const char *src, zc_tok_vec_t *out, char *err_buf, size_t e
 void zc_module_init(zc_module_t *mod, const char *filename) {
     memset(mod, 0, sizeof(*mod));
     snprintf(mod->filename, sizeof(mod->filename), "%s", filename ? filename : "<memory>");
-    mod->expr_cap = 65536;
+    mod->expr_cap = 131072;
     mod->expr_pool = (zc_expr_t *)calloc((size_t)mod->expr_cap, sizeof(zc_expr_t));
-    mod->stmt_cap = 16384;
+    mod->stmt_cap = 32768;
     mod->stmt_pool = (zc_stmt_t *)calloc((size_t)mod->stmt_cap, sizeof(zc_stmt_t));
-    mod->stmt_ptr_cap = 32768;
+    mod->stmt_ptr_cap = 65536;
     mod->stmt_ptr_pool = (zc_stmt_t **)calloc((size_t)mod->stmt_ptr_cap, sizeof(zc_stmt_t *));
 }
 
@@ -594,6 +594,10 @@ static zc_expr_t *parse_postfix(zc_parser_t *p) {
                 if (strcmp(call->name, "load4") == 0 || strcmp(call->name, "store4") == 0) p->cur_kernel->uses_vec4 = true;
                 if (strcmp(call->name, "mma_tile16") == 0) {
                     p->cur_kernel->uses_tile_mma = true;
+                    p->cur_kernel->uses_vec4 = true;
+                }
+                if (strcmp(call->name, "mma_tile64x128") == 0) {
+                    p->cur_kernel->uses_tile_mma64x128 = true;
                     p->cur_kernel->uses_vec4 = true;
                 }
             }

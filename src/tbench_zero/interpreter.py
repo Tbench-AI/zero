@@ -458,8 +458,8 @@ def simulate_kernel(
                 buf_a = args[st.a_tensor]
                 buf_b = args[st.b_tensor]
                 buf_c = args[st.c_tensor]
-                for ri in range(16):
-                    for cj in range(16):
+                for ri in range(st.tile_m):
+                    for cj in range(st.tile_n):
                         acc = _f32(0.0)
                         for kk in range(k_lim):
                             av = _read_elem(ta.dtype, buf_a[flat_index(ta, (row0 + ri, kk))])

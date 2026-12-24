@@ -692,7 +692,8 @@ static bool expr_is_uniform_native(const zc_vctx_t *vc, const zc_expr_t *e) {
 static bool stmt_has_sync_v(const zc_stmt_t *st) {
     if (!st) return false;
     if (st->kind == ZST_EXPR && st->expr && st->expr->kind == ZEX_CALL &&
-        (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0)) return true;
+        (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0 ||
+         strcmp(st->expr->name, "mma_tile64x128") == 0)) return true;
     if ((st->kind == ZST_ASSIGN || st->kind == ZST_LET) && st->expr && st->expr->kind == ZEX_CALL &&
         (strcmp(st->expr->name, "block_sum") == 0 || strcmp(st->expr->name, "block_max") == 0)) return true;
     if (st->kind == ZST_FOR) {
@@ -1467,12 +1468,12 @@ static void emit_dim_ref_smt(const zc_dim_ref_t *dr, zc_sbuf_t *out) {
     else sb_printf(out, "%s", dr->name);
 }
 
-static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
+static void check_mma_tile(zc_vctx_t *vc, const zc_expr_t *e, int64_t tm, int64_t tn, int64_t tk, const char *mma_name) {
     if (e->n_args != 6 || e->args[0]->kind != ZEX_VAR || e->args[1]->kind != ZEX_VAR || e->args[2]->kind != ZEX_VAR) {
         vc->errors++;
         if (!vc->quiet) {
-            fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16(C, A, B, row0, col0, K)` expects 3 tensor vars and 3 integer dims.\n",
-                    vc->mod->filename, e->line);
+            fprintf(stderr, "error[Z1502]: %s:%d: `%s(C, A, B, row0, col0, K)` expects 3 tensor vars and 3 integer dims.\n",
+                    vc->mod->filename, e->line, mma_name);
         }
         return;
     }
@@ -1482,16 +1483,17 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
         !expr_is_uniform_native(vc, e->args[5])) {
         vc->errors++;
         if (!vc->quiet) {
-            fprintf(stderr, "error[Z1401]: %s:%d: `mma_tile16` must be executed uniformly across the workgroup with uniform tile coordinates.\n",
-                    vc->mod->filename, e->line);
+            fprintf(stderr, "error[Z1401]: %s:%d: `%s` must be executed uniformly across the workgroup with uniform tile coordinates.\n",
+                    vc->mod->filename, e->line, mma_name);
         }
     }
     int64_t bthreads = vc->k->block[0] * (vc->k->n_block > 1 ? vc->k->block[1] : 1);
-    if (bthreads < vc->t->subgroup_width || (bthreads % vc->t->subgroup_width) != 0) {
+    int64_t req_mult = (tm == 64) ? 128 : (int64_t)vc->t->subgroup_width;
+    if (bthreads < req_mult || (bthreads % req_mult) != 0) {
         vc->errors++;
         if (!vc->quiet) {
-            fprintf(stderr, "error[Z1501]: %s:%d: `mma_tile16` requires block size %" PRId64 " to be a positive multiple of subgroup width %d on `%s`.\n",
-                    vc->mod->filename, e->line, bthreads, vc->t->subgroup_width, vc->t->id);
+            fprintf(stderr, "error[Z1501]: %s:%d: `%s` requires block size %" PRId64 " to be a positive multiple of %" PRId64 " on `%s`.\n",
+                    vc->mod->filename, e->line, mma_name, bthreads, req_mult, vc->t->id);
         }
     }
     const zc_param_t *cp = find_kparam(vc->k, e->args[0]->name);
@@ -1501,8 +1503,8 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
         cp->access != ZACC_OUT || ap->access != ZACC_IN || bp->access != ZACC_IN) {
         vc->errors++;
         if (!vc->quiet) {
-            fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16` requires 2D Out tensor C and 2D In tensors A, B.\n",
-                    vc->mod->filename, e->line);
+            fprintf(stderr, "error[Z1502]: %s:%d: `%s` requires 2D Out tensor C and 2D In tensors A, B.\n",
+                    vc->mod->filename, e->line, mma_name);
         }
         return;
     }
@@ -1526,8 +1528,8 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
     if (!ok_r || !ok_c || !ok_k) {
         vc->errors++;
         if (!vc->quiet) {
-            fprintf(stderr, "error[Z1502]: %s:%d: Could not encode `mma_tile16` coordinates into SMT.\n",
-                    vc->mod->filename, e->line);
+            fprintf(stderr, "error[Z1502]: %s:%d: Could not encode `%s` coordinates into SMT.\n",
+                    vc->mod->filename, e->line, mma_name);
         }
     } else {
         zc_sbuf_t smt;
@@ -1535,16 +1537,16 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
         build_base_smt(vc, &smt, true, true);
         sb_printf(&smt,
                   "(assert (or (< %s 0) (< %s 0) (<= %s 0) "
-                  "(not (= (mod %s 16) 0)) (not (= (mod %s 16) 0)) (not (= (mod %s 16) 0)) "
-                  "(not (= (mod %s 16) 0)) (not (= (mod %s 16) 0)) "
-                  "(> (+ %s 16) %s) (> (+ %s 16) %s) "
-                  "(> (+ %s 16) %s) (> (+ %s 16) %s) "
+                  "(not (= (mod %s %" PRId64 ") 0)) (not (= (mod %s %" PRId64 ") 0)) (not (= (mod %s %" PRId64 ") 0)) "
+                  "(not (= (mod %s %" PRId64 ") 0)) (not (= (mod %s %" PRId64 ") 0)) "
+                  "(> (+ %s %" PRId64 ") %s) (> (+ %s %" PRId64 ") %s) "
+                  "(> (+ %s %" PRId64 ") %s) (> (+ %s %" PRId64 ") %s) "
                   "(> %s %s) (> %s %s)))\n",
                   r_smt.data, c_smt.data, k_smt.data,
-                  r_smt.data, c_smt.data, k_smt.data,
-                  c_m.data, c_n.data,
-                  r_smt.data, c_m.data, r_smt.data, a_m.data,
-                  c_smt.data, c_n.data, c_smt.data, b_n.data,
+                  r_smt.data, tm, c_smt.data, tn, k_smt.data, tk,
+                  c_m.data, tm, c_n.data, tn,
+                  r_smt.data, tm, c_m.data, r_smt.data, tm, a_m.data,
+                  c_smt.data, tn, c_n.data, c_smt.data, tn, b_n.data,
                   k_smt.data, a_k.data, k_smt.data, b_k.data);
         char model[1024];
         int st = zero_z3_check_smt2(vc->z3, smt.data, vc->timeout_ms, model, sizeof(model));
@@ -1552,8 +1554,8 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
         if (st != ZERO_Z3_UNSAT) {
             vc->errors++;
             if (!vc->quiet) {
-                fprintf(stderr, "error[Z1502]: %s:%d: `mma_tile16` 16x16x16 bounds or mod-16 alignment precondition failed.\n",
-                        vc->mod->filename, e->line);
+                fprintf(stderr, "error[Z1502]: %s:%d: `%s` %" PRId64 "x%" PRId64 "x%" PRId64 " bounds or alignment precondition failed.\n",
+                        vc->mod->filename, e->line, mma_name, tm, tn, tk);
                 if (model[0]) fprintf(stderr, "  Z3 counterexample:\n%s\n", model);
             }
         }
@@ -1562,8 +1564,8 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
         if (!find_bounded_tensor(vc, ap->name, &la) || !find_bounded_tensor(vc, bp->name, &lb)) {
             vc->errors++;
             if (!vc->quiet) {
-                fprintf(stderr, "error[Z1302]: %s:%d: `mma_tile16` inputs `%s` and `%s` require `bounded(...)` contracts.\n",
-                        vc->mod->filename, e->line, ap->name, bp->name);
+                fprintf(stderr, "error[Z1302]: %s:%d: `%s` inputs `%s` and `%s` require `bounded(...)` contracts.\n",
+                        vc->mod->filename, e->line, mma_name, ap->name, bp->name);
             }
         } else {
             zc_sbuf_t kq;
@@ -1576,8 +1578,8 @@ static void check_mma_tile16(zc_vctx_t *vc, const zc_expr_t *e) {
             if (kst != ZERO_Z3_UNSAT || isinf(max_prod) || max_prod > ZC_F32_MAX) {
                 vc->errors++;
                 if (!vc->quiet) {
-                    fprintf(stderr, "error[Z1302]: %s:%d: `mma_tile16` K dimension (> 65536) or product bound may overflow f32.\n",
-                            vc->mod->filename, e->line);
+                    fprintf(stderr, "error[Z1302]: %s:%d: `%s` K dimension (> 65536) or product bound may overflow f32.\n",
+                            vc->mod->filename, e->line, mma_name);
                 }
             }
         }
@@ -1597,7 +1599,9 @@ static void walk_expr_v(zc_vctx_t *vc, const zc_expr_t *e) {
         } else if (strcmp(e->name, "store4") == 0 && e->n_args >= 3 && e->args[0]->kind == ZEX_VAR) {
             check_global_or_shared_access(vc, e->args[0]->name, &e->args[1], e->n_args - 2, e->line, 4, true);
         } else if (strcmp(e->name, "mma_tile16") == 0) {
-            check_mma_tile16(vc, e);
+            check_mma_tile(vc, e, 16, 16, 16, "mma_tile16");
+        } else if (strcmp(e->name, "mma_tile64x128") == 0) {
+            check_mma_tile(vc, e, 64, 128, 64, "mma_tile64x128");
         } else if (strcmp(e->name, "sync_threads") == 0 || strcmp(e->name, "block_sum") == 0 || strcmp(e->name, "block_max") == 0) {
             if (vc->in_non_uniform) {
                 vc->errors++;
@@ -1718,7 +1722,8 @@ static void walk_stmts_v(zc_vctx_t *vc, zc_stmt_t *const *stmts, int n) {
         } else if (st->kind == ZST_EXPR) {
             check_nested_reductions(vc, st->expr, false);
             bool is_sync = st->expr && st->expr->kind == ZEX_CALL &&
-                           (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0);
+                           (strcmp(st->expr->name, "sync_threads") == 0 || strcmp(st->expr->name, "mma_tile16") == 0 ||
+                            strcmp(st->expr->name, "mma_tile64x128") == 0);
             walk_expr_v(vc, st->expr);
             if (st->expr && st->expr->kind == ZEX_CALL && strcmp(st->expr->name, "store4") == 0 && st->expr->n_args > 0) {
                 check_float_subexprs(vc, st->expr->args[st->expr->n_args - 1], true);
@@ -2169,7 +2174,12 @@ bool zc_verify_module_native(
                 if (!quiet) fprintf(stderr, "error[Z1104]: Workgroup reduction requires block threads multiple of %d on `%s`.\n", t->subgroup_width, t->id);
             }
             int64_t red_smem = uses_red ? (strcmp(t->backend, "vulkan") == 0 ? 256 : (bthreads / t->subgroup_width) * 4) : 0;
-            int64_t mma_smem = (k->uses_tile_mma && strcmp(t->backend, "metal") == 0) ? 3072 : 0;
+            int64_t mma_smem = 0;
+            if (k->uses_tile_mma && strcmp(t->backend, "metal") == 0) mma_smem += 3072;
+            if (k->uses_tile_mma64x128) {
+                if (strcmp(t->backend, "hip") == 0) mma_smem += 24576;
+                else if (strcmp(t->backend, "metal") == 0) mma_smem += 12288;
+            }
             int64_t tot_smem = user_smem + red_smem + mma_smem;
             if (tot_smem > t->static_shared_limit) {
                 vc->errors++;

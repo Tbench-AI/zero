@@ -26,7 +26,7 @@
 #define ZC_MAX_STRUCTS   32
 #define ZC_MAX_FIELDS    16
 #define ZC_MAX_KERNELS   32
-#define ZC_MAX_FUNCS     128
+#define ZC_MAX_FUNCS     256
 #define ZC_MAX_SHARED    16
 #define ZC_MAX_REQUIRES  32
 
@@ -187,6 +187,7 @@ typedef struct {
     bool uses_fp16;
     bool uses_vec4;
     bool uses_tile_mma;
+    bool uses_tile_mma64x128;
 } zc_kernel_t;
 
 typedef struct {

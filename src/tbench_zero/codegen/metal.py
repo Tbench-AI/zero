@@ -226,11 +226,18 @@ class _MetalEmitter:
                 ta = self.tensors[st.a_tensor]
                 tc = self.tensors[st.c_tensor]
                 n_dim_m = _dim_msl(tc.shape[1])
-                fn_mma = "zero_mma_tile16_bf16" if ta.dtype == "bf16" else "zero_mma_tile16_fp16"
-                out.append(
-                    f"{indent}{fn_mma}({st.c_tensor}, {st.a_tensor}, {st.b_tensor}, "
-                    f"{self.expr(st.row0)}, {self.expr(st.col0)}, {self.expr(st.k_dim)}, {n_dim_m}, _lt, _zero_mma_a, _zero_mma_b, _zero_mma_c);"
-                )
+                if st.tile_m == 64:
+                    fn_mma = "zero_mma_tile64x128_bf16" if ta.dtype == "bf16" else "zero_mma_tile64x128_fp16"
+                    out.append(
+                        f"{indent}{fn_mma}({st.c_tensor}, {st.a_tensor}, {st.b_tensor}, "
+                        f"{self.expr(st.row0)}, {self.expr(st.col0)}, {self.expr(st.k_dim)}, {n_dim_m}, _lt, _zero_mma64_a, _zero_mma64_b);"
+                    )
+                else:
+                    fn_mma = "zero_mma_tile16_bf16" if ta.dtype == "bf16" else "zero_mma_tile16_fp16"
+                    out.append(
+                        f"{indent}{fn_mma}({st.c_tensor}, {st.a_tensor}, {st.b_tensor}, "
+                        f"{self.expr(st.row0)}, {self.expr(st.col0)}, {self.expr(st.k_dim)}, {n_dim_m}, _lt, _zero_mma_a, _zero_mma_b, _zero_mma_c);"
+                    )
             elif isinstance(st, ForStmt):
                 tid = self._next_tmp()
                 stop_var = f"_z_stop_{tid}"
@@ -267,7 +274,7 @@ def emit_metal_source(
         f"// Verification: {vstatus} | Source SHA-256: {sha}",
         "",
         "#include <metal_stdlib>",
-        *(["#include <metal_simdgroup_matrix>"] if kernel.uses_tile_mma else []),
+        *(["#include <metal_simdgroup_matrix>"] if kernel.uses_any_mma else []),
         "using namespace metal;",
         "",
         "inline float zero_v4_max_elem(float4 v) { return metal::fmax(metal::fmax(v.x, v.y), metal::fmax(v.z, v.w)); }",
@@ -409,6 +416,109 @@ def emit_metal_source(
             ]
         )
 
+    if kernel.uses_tile_mma64x128:
+        lines.extend(
+            [
+                "inline void zero_mma_tile64x128_bf16(",
+                "    device float* C, device const uint16_t* A, device const uint16_t* B,",
+                "    int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt,",
+                "    threadgroup float* sa, threadgroup float* sb",
+                ") {",
+                "    const uint sg = lt >> 5;",
+                "    const uint sg_m = (sg >> 1) * 32u;",
+                "    const uint sg_n = (sg & 1u) * 64u;",
+                "    simdgroup_float8x8 c_frag[4][8];",
+                "    if (lt < 128u) {",
+                "        for (uint mi = 0u; mi < 4u; ++mi)",
+                "            for (uint nj = 0u; nj < 8u; ++nj)",
+                "                c_frag[mi][nj] = simdgroup_float8x8(0.0f);",
+                "    }",
+                "    for (int64_t kk = 0; kk < K; kk += 16) {",
+                "        if (lt < 128u) {",
+                "            for (uint idx = lt; idx < 1024u; idx += 128u) {",
+                "                uint r = idx >> 4; uint c = idx & 15u;",
+                "                sa[idx] = zero_bf16_to_f32(A[static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk + c)]);",
+                "            }",
+                "            for (uint idx = lt; idx < 2048u; idx += 128u) {",
+                "                uint r = idx >> 7; uint c = idx & 127u;",
+                "                sb[idx] = zero_bf16_to_f32(B[static_cast<uint64_t>(kk + r) * N + static_cast<uint64_t>(col0 + c)]);",
+                "            }",
+                "        }",
+                "        threadgroup_barrier(mem_flags::mem_threadgroup);",
+                "        if (lt < 128u) {",
+                "            for (uint ks = 0u; ks < 16u; ks += 8u) {",
+                "                simdgroup_float8x8 a_f[4];",
+                "                for (uint mi = 0u; mi < 4u; ++mi)",
+                "                    simdgroup_load(a_f[mi], sa, 16, ulong2(ks, sg_m + mi * 8u));",
+                "                for (uint nj = 0u; nj < 8u; ++nj) {",
+                "                    simdgroup_float8x8 b_f;",
+                "                    simdgroup_load(b_f, sb, 128, ulong2(sg_n + nj * 8u, ks));",
+                "                    for (uint mi = 0u; mi < 4u; ++mi)",
+                "                        simdgroup_multiply_accumulate(c_frag[mi][nj], a_f[mi], b_f, c_frag[mi][nj]);",
+                "                }",
+                "            }",
+                "        }",
+                "        threadgroup_barrier(mem_flags::mem_threadgroup);",
+                "    }",
+                "    if (lt < 128u) {",
+                "        for (uint mi = 0u; mi < 4u; ++mi)",
+                "            for (uint nj = 0u; nj < 8u; ++nj)",
+                "                simdgroup_store(c_frag[mi][nj], C + static_cast<uint64_t>(row0 + sg_m + mi * 8u) * N + static_cast<uint64_t>(col0 + sg_n + nj * 8u), N);",
+                "    }",
+                "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+                "}",
+                "inline void zero_mma_tile64x128_fp16(",
+                "    device float* C, device const uint16_t* A, device const uint16_t* B,",
+                "    int64_t row0, int64_t col0, int64_t K, uint64_t N, uint lt,",
+                "    threadgroup float* sa, threadgroup float* sb",
+                ") {",
+                "    const uint sg = lt >> 5;",
+                "    const uint sg_m = (sg >> 1) * 32u;",
+                "    const uint sg_n = (sg & 1u) * 64u;",
+                "    simdgroup_float8x8 c_frag[4][8];",
+                "    if (lt < 128u) {",
+                "        for (uint mi = 0u; mi < 4u; ++mi)",
+                "            for (uint nj = 0u; nj < 8u; ++nj)",
+                "                c_frag[mi][nj] = simdgroup_float8x8(0.0f);",
+                "    }",
+                "    for (int64_t kk = 0; kk < K; kk += 16) {",
+                "        if (lt < 128u) {",
+                "            for (uint idx = lt; idx < 1024u; idx += 128u) {",
+                "                uint r = idx >> 4; uint c = idx & 15u;",
+                "                sa[idx] = zero_fp16_to_f32(A[static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(K) + static_cast<uint64_t>(kk + c)]);",
+                "            }",
+                "            for (uint idx = lt; idx < 2048u; idx += 128u) {",
+                "                uint r = idx >> 7; uint c = idx & 127u;",
+                "                sb[idx] = zero_fp16_to_f32(B[static_cast<uint64_t>(kk + r) * N + static_cast<uint64_t>(col0 + c)]);",
+                "            }",
+                "        }",
+                "        threadgroup_barrier(mem_flags::mem_threadgroup);",
+                "        if (lt < 128u) {",
+                "            for (uint ks = 0u; ks < 16u; ks += 8u) {",
+                "                simdgroup_float8x8 a_f[4];",
+                "                for (uint mi = 0u; mi < 4u; ++mi)",
+                "                    simdgroup_load(a_f[mi], sa, 16, ulong2(ks, sg_m + mi * 8u));",
+                "                for (uint nj = 0u; nj < 8u; ++nj) {",
+                "                    simdgroup_float8x8 b_f;",
+                "                    simdgroup_load(b_f, sb, 128, ulong2(sg_n + nj * 8u, ks));",
+                "                    for (uint mi = 0u; mi < 4u; ++mi)",
+                "                        simdgroup_multiply_accumulate(c_frag[mi][nj], a_f[mi], b_f, c_frag[mi][nj]);",
+                "                }",
+                "            }",
+                "        }",
+                "        threadgroup_barrier(mem_flags::mem_threadgroup);",
+                "    }",
+                "    if (lt < 128u) {",
+                "        for (uint mi = 0u; mi < 4u; ++mi)",
+                "            for (uint nj = 0u; nj < 8u; ++nj)",
+                "                simdgroup_store(c_frag[mi][nj], C + static_cast<uint64_t>(row0 + sg_m + mi * 8u) * N + static_cast<uint64_t>(col0 + sg_n + nj * 8u), N);",
+                "    }",
+                "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+                "}",
+                "",
+            ]
+        )
+
     if kernel.uses_block_sum:
         lines.extend(
             [
@@ -494,6 +604,9 @@ def emit_metal_source(
         lines.append("    threadgroup float _zero_mma_a[256];")
         lines.append("    threadgroup float _zero_mma_b[256];")
         lines.append("    threadgroup float _zero_mma_c[256];")
+    if kernel.uses_tile_mma64x128:
+        lines.append("    threadgroup float _zero_mma64_a[1024];")
+        lines.append("    threadgroup float _zero_mma64_b[2048];")
     lines.extend(em.emit_stmts(kernel.body, "    "))
     lines.append("}")
     lines.append("")

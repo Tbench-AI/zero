@@ -224,14 +224,17 @@ class _VulkanEmitter:
                 n_dim_g = _dim_glsl(tc.shape[1])
                 load_fn = "zero_bf16_load" if ta.dtype == "bf16" else "zero_fp16_load"
                 tid = self._next_tmp()
-                out.append(f"{indent}{{ /* verified 16x16x16 tile matmul */")
+                total_out = st.tile_m * st.tile_n
+                col_shift = 7 if st.tile_n == 128 else 4
+                col_mask = st.tile_n - 1
+                out.append(f"{indent}{{ /* verified {st.tile_m}x{st.tile_n}x{st.tile_k} tile matmul */")
                 out.append(f"{indent}    int _mr0_{tid} = {self.expr(st.row0)};")
                 out.append(f"{indent}    int _mc0_{tid} = {self.expr(st.col0)};")
                 out.append(f"{indent}    int _mk_{tid} = {self.expr(st.k_dim)};")
                 out.append(f"{indent}    int _mn_{tid} = {n_dim_g};")
                 out.append(f"{indent}    uint _mlt_{tid} = gl_LocalInvocationIndex;")
-                out.append(f"{indent}    for (uint _idx = _mlt_{tid}; _idx < 256u; _idx += {self.k.block_threads}u) {{")
-                out.append(f"{indent}        int _ri = int(_idx >> 4u); int _cj = int(_idx & 15u);")
+                out.append(f"{indent}    for (uint _idx = _mlt_{tid}; _idx < {total_out}u; _idx += {self.k.block_threads}u) {{")
+                out.append(f"{indent}        int _ri = int(_idx >> {col_shift}u); int _cj = int(_idx & {col_mask}u);")
                 out.append(f"{indent}        float _acc = 0.0;")
                 out.append(f"{indent}        for (int _kk = 0; _kk < _mk_{tid}; ++_kk) {{")
                 out.append(f"{indent}            int _ao = (_mr0_{tid} + _ri) * _mk_{tid} + _kk;")
