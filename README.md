@@ -259,6 +259,28 @@ NVIDIA **H100 80GB HBM3** measurements are published live above ([`benchmarks/re
 
 ---
 
+## Where We Need Help (Contributors Welcome)
+
+Zero is Apache-2.0 and built in the open. We actively welcome contributors across GPU performance engineering, formal verification, runtime systems, and hardware benchmarking ([browse all issues](https://github.com/Tbench-AI/zero/issues) · [join Discussions](https://github.com/Tbench-AI/zero/discussions)):
+
+- **Physical Silicon Benchmarks ([Issue #2](https://github.com/Tbench-AI/zero/issues/2)):** Run our zero-mock harnesses on **AMD Instinct MI300X / MI325X (`hip_bench.hip`)**, **NVIDIA Blackwell B200 (`cuda_bench.cu`)**, **Apple M3/M4 (`metal_bench.mm`)**, and **Vulkan 1.2 GPUs** and PR the raw JSON output.
+- **Peak Roofline GEMM & Attention (`v0.7.0`):** 2-warpgroup `128x256` Hopper WGMMA + TMA (`cp.async.bulk.tensor`) + L2 CTA swizzling ([Issue #6](https://github.com/Tbench-AI/zero/issues/6)), plus Tensor/Matrix Core lowering for `flash_attn_v2` (GQA/MLA & PagedAttention).
+- **Low-Precision Quantization & Autodiff:** FP8 (`e4m3`/`e5m2`) & INT4/INT8 quantized storage with Z3 interval bounds ([Issue #7](https://github.com/Tbench-AI/zero/issues/7)), and cross-thread reduction adjoints (`block_sum`/`block_max`) in `zero grad` ([Issue #8](https://github.com/Tbench-AI/zero/issues/8)).
+- **New Verified LLM Kernels (`good first issue`):** MoE Top-K routing + scatter/gather, Grouped-Query Attention (GQA), Paged KV-cache append, Cross-Entropy fused loss, and LayerNorm/GeGLU.
+- **Distributed Runtime, Backends & Tooling:** GPU-direct NCCL/RCCL transport for `zero-dist`, Intel Xe / WebGPU SPIR-V validation, VS Code / Neovim LSP diagnostics, and PyPI Trusted Publisher + Homebrew tap ([Issue #9](https://github.com/Tbench-AI/zero/issues/9)).
+
+---
+
+## Tbench Open-Source Ecosystem
+
+| Repository | Focus | License | Live Page |
+| --- | --- | --- | --- |
+| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache-2.0 | [tbench.in/zero](https://tbench.in/zero) |
+| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache-2.0 | [relay.tbench.in](https://relay.tbench.in) |
+| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache-2.0 | [redbox.tbench.in](https://redbox.tbench.in) |
+
+---
+
 ## License & Trademarks
 
 Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for mandatory attribution and [TRADEMARKS.md](TRADEMARKS.md) for Tbench Inc. trademark rules.
