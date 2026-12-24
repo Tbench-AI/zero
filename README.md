@@ -2,13 +2,17 @@
 
 **Write an AI/GPU kernel once. Prove memory bounds, alignment, integer safety, numerical preconditions, barrier uniformity, and shared-memory race freedom before launch. Compile cleanly to zero-dependency NVIDIA CUDA, AMD ROCm HIP, Apple Silicon Metal, Vulkan SPIR-V, and portable CPU C11.**
 
-Zero (`tbench-zero` v0.6.0) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90`/`sm_90a` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+Zero (`tbench-zero` v0.6.1) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90`/`sm_90a` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+
+> **Live Benchmarks & Releases:** [tbench.in/zero](https://tbench.in/zero) · [H100 Benchmark Deep-Dive](https://tbench.in/blog/tbench-zero-v06-physical-h100-benchmarks) · [v0.6.1 Prebuilt Binaries (Linux / macOS / Windows)](https://github.com/Tbench-AI/zero/releases/tag/v0.6.1) · [Raw H100 JSON](benchmarks/results_h100.json)
 
 ---
 
-## Measured Physical NVIDIA H100 80GB HBM3 Benchmarks (`v0.6.0`)
+## Measured Physical NVIDIA H100 80GB HBM3 Benchmarks (`v0.6.1`)
 
-Captured directly on a physical **NVIDIA H100 80GB HBM3** (`cc 9.0`, CUDA `12.8` `nvcc` / PyTorch `2.16.0+cu132`, strict `--ftz=false --prec-div=true --prec-sqrt=true --fmad=false`; raw JSON at [`benchmarks/results_h100.json`](benchmarks/results_h100.json), reproducible via `modal run benchmarks/modal_gpu_bench.py --h100-only`). Full-matrix `512x512x512` BF16 -> F32 parity vs `torch.matmul` passes with **`max_abs_err = 0.000019` (`1.9e-5`)** on both `-arch=sm_90` and `-arch=sm_90a` native Hopper WGMMA:
+Captured directly on a physical **NVIDIA H100 80GB HBM3** (`cc 9.0`, CUDA `12.8` `nvcc` / PyTorch `2.16.0+cu132`, strict `--ftz=false --prec-div=true --prec-sqrt=true --fmad=false`; raw JSON at [`benchmarks/results_h100.json`](benchmarks/results_h100.json), reproducible via `modal run benchmarks/modal_gpu_bench.py --h100-only`).
+
+- **Full-Matrix Numerical Parity (`512x512x512` BF16 -> F32 vs `torch.matmul` cuBLAS):** `gemm_wgmma_64x128` (`-arch=sm_90a` native Hopper WGMMA), `gemm_wgmma_64x128` (`-arch=sm_90` `mma.sync`), and `gemm_wmma` (`-arch=sm_90`) all **PASS** with **`max_abs_err = 0.000019` (`1.9e-5`), `mean_abs_err = 0.000002` (`2e-6`)**, `rc = 0`.
 
 | Kernel (Shape) | Zero (`-arch=sm_90a`) | Same-GPU PyTorch / cuBLAS | Comparison |
 |---|---:|---:|---|
@@ -40,7 +44,7 @@ Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.c
 
 ---
 
-## Six-Layer Multi-Vendor AI/ML Ecosystem (v0.6.0)
+## Six-Layer Multi-Vendor AI/ML Ecosystem (v0.6.1)
 
 | Layer | CLI / Module | What It Delivers |
 |---|---|---|
@@ -136,7 +140,7 @@ zero check examples/unsafe_barrier.zero
 zero check examples/unsafe_epsilon.zero
 zero check examples/unsafe_exp_overflow.zero
 
-# 2. Verify all 10 LLM kernels across CUDA, HIP, Metal, Vulkan, and CPU C11
+# 2. Verify all 15 LLM kernels across CUDA, HIP, Metal, Vulkan, and CPU C11
 zero check kernels/softmax.zero --target all
 zero check kernels/flash_attn.zero --target all
 
@@ -242,16 +246,16 @@ diff -u /tmp/stage3_gen2.c /tmp/stage3_gen3.c
 
 ## Verification & CI Honesty
 
-Every push runs live GitHub Actions CI across **5 real native vendor compilers compiling BOTH Stage-0 Python AND Stage-2 Native `zeroc` outputs**:
-- **Stage-2 Native `zeroc` Compiler + Zero-in-Zero Bootstrap (`native-zeroc-compiler`):** Built with Clang ASan/UBSan (`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`), dynamically loading `libz3.so` with zero Python, proving all negative counterexamples (`Z1001`, `Z1401`, `Z1301`, `Z1302`, `Z1402`, multiplicative loop widening), building all 10 LLM kernels across all 6 hardware targets (`70` native files), and executing the Zero-in-Zero bootstrap (`examples/selfhost_compiler.zero` compiling `examples/bootstrap_target.zero` -> strict C11 -> verified native output `55 55`).
+Every push runs live GitHub Actions CI across **5 real native vendor compilers compiling Stage-0 Python, Stage-2 Native `zeroc`, AND Stage-3 Self-Hosted `zc_s3_gen2` outputs** (plus cross-platform `v0.6.1` release binaries with SHA-256 checksums and GitHub Build Provenance Attestations):
+- **Stage-2 Native `zeroc` + Stage-3 Fixed-Point Self-Hosting (`native-zeroc-compiler`):** Built with Clang ASan/UBSan (`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`), dynamically loading `libz3.so` with zero Python, proving all negative counterexamples (`Z1001`, `Z1401`, `Z1301`, `Z1302`, `Z1402`, multiplicative loop widening), building all 15 LLM kernels across all 6 hardware targets, and proving 0-byte-diff fixed-point self-hosting (`Gen2 == Gen3` via `diff -u`).
 - **Python 3.11 / 3.12 / 3.13** on `ubuntu-latest` and `windows-latest` (`compileall -W error::SyntaxWarning` + full unit, ecosystem, and adversarial soundness regression suites).
-- **NVIDIA CUDA compilation** using real `nvcc` inside `nvidia/cuda:12.8.0-devel-ubuntu22.04` targeting `-arch=sm_90` and `-arch=sm_100` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted kernels (40 `.o` objects).
-- **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted kernels (20 `.o` objects).
-- **Apple Silicon Metal compilation** using real `xcrun -sdk macosx metal -std=metal3.1` on `macos-latest` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted shaders (20 `.air` shaders).
-- **Vulkan SPIR-V compilation** using real Khronos `glslangValidator -V` across all 10 Python-emitted AND all 10 native-`zeroc`-emitted `.comp` shaders (20 `.spv` binaries).
+- **NVIDIA CUDA compilation** using real `nvcc` inside `nvidia/cuda:12.8.0-devel-ubuntu22.04` targeting `-arch=sm_90`, `-arch=sm_90a` (Hopper WGMMA), and `-arch=sm_100` across Python-emitted, native-`zeroc`-emitted, and Stage-3 self-hosted kernels.
+- **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` across all 15 LLM kernels.
+- **Apple Silicon Metal compilation** using real `xcrun -sdk macosx metal -std=metal3.1` on `macos-latest` across all 15 LLM kernels.
+- **Vulkan SPIR-V compilation** using real Khronos `glslangValidator -V` across all 15 LLM kernels.
 - **CPU C11 native execution** with GCC differential tests (`subgroup=32` & `64`) plus Clang `-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined` (ASan/UBSan) across generated kernels and `runtime/zero_tensor.c`.
 
-We do **not** publish synthetic or unmeasured GPU hardware speedups. Live H100/B200/MI300X runtime benchmarks are tracked in [Issue #2](https://github.com/Tbench-AI/zero/issues/2).
+NVIDIA **H100 80GB HBM3** measurements are published live above ([`benchmarks/results_h100.json`](benchmarks/results_h100.json)) and on [tbench.in/zero](https://tbench.in/zero). We never publish synthetic or extrapolated GPU speedups; physical silicon runs for Blackwell B200, AMD MI300X, and Apple M-series are tracked in [Issue #2](https://github.com/Tbench-AI/zero/issues/2).
 
 ---
 

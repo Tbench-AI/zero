@@ -1,6 +1,6 @@
-# Scope, Trusted Computing Base & Limitations (v0.6.0)
+# Scope, Trusted Computing Base & Limitations (v0.6.1)
 
-Zero v0.6.0 prioritizes mathematical soundness, multi-vendor portability, true self-hosting, and zero-dependency native output across NVIDIA CUDA (`sm_90` / `sm_90a` / `sm_100`), AMD ROCm HIP (`gfx942`), Apple Silicon Metal (MSL 3.1), Vulkan 1.2 SPIR-V, and portable CPU C11.
+Zero v0.6.1 prioritizes mathematical soundness, multi-vendor portability, true self-hosting, prebuilt native binary distribution (`zeroc` for Linux x86_64, macOS arm64, Windows x86_64 with `SHA256SUMS.txt` and GitHub Build Provenance Attestations), and zero-dependency native output across NVIDIA CUDA (`sm_90` / `sm_90a` / `sm_100`), AMD ROCm HIP (`gfx942`), Apple Silicon Metal (MSL 3.1), Vulkan 1.2 SPIR-V, and portable CPU C11.
 
 ## Trusted Computing Base (TCB)
 A passing `zero check`, `zeroc check`, or Stage-3 `zc_s3_gen2 check` report establishes that the modeled safety obligations are `UNSAT` under Zero's verification encoding. The TCB includes:

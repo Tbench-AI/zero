@@ -4,9 +4,9 @@ Zero publishes **only measured hardware numbers** — never synthetic estimates.
 
 ---
 
-## Measured Physical Silicon Results: NVIDIA H100 80GB HBM3 (`v0.6.0`)
+## Measured Physical Silicon Results: NVIDIA H100 80GB HBM3 (`v0.6.1`)
 
-Captured via `modal run benchmarks/modal_gpu_bench.py --h100-only` on a physical **NVIDIA H100 80GB HBM3** (`cc 9.0`, CUDA `12.8` `nvcc` / PyTorch `2.16.0+cu132`, strict `--ftz=false --prec-div=true --prec-sqrt=true --fmad=false`). Raw JSON output is committed at [`benchmarks/results_h100.json`](results_h100.json).
+Captured via `modal run benchmarks/modal_gpu_bench.py --h100-only` on a physical **NVIDIA H100 80GB HBM3** (`cc 9.0`, CUDA `12.8` `nvcc` / PyTorch `2.16.0+cu132`, strict `--ftz=false --prec-div=true --prec-sqrt=true --fmad=false`). Raw JSON output is committed at [`benchmarks/results_h100.json`](results_h100.json) and published live at [tbench.in/zero](https://tbench.in/zero) and [tbench.in/blog/tbench-zero-v06-physical-h100-benchmarks](https://tbench.in/blog/tbench-zero-v06-physical-h100-benchmarks).
 
 ### 1. Full-Matrix Numerical Parity vs PyTorch / cuBLAS (`torch.matmul`, `512x512x512` BF16 -> F32)
 
