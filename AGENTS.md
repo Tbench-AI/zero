@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Guide for Tbench Zero (`Tbench-AI/zero`)
 
-Tbench Zero is a **formally verified multi-vendor GPU kernel language & self-hosted native compiler** (Apache-2.0).
+Tbench Zero is a **formally verified multi-vendor GPU kernel language & self-hosted native compiler** (Apache 2.0-NC, `LicenseRef-Apache-2.0-NC`).
 Unlike CUDA/Triton/HIP, every `@kernel` in Zero is **mathematically proved safe on CPU via Z3 SMT** before any GPU code is emitted or executed. One verified `.zero` file lowers directly to:
 - **NVIDIA CUDA** (`.sm90.cu` Hopper H100, `.sm100.cu` Blackwell B200 — including `nvcuda::wmma` Tensor Cores & 128-bit `float4` loads)
 - **AMD ROCm HIP** (`.gfx942.hip` Instinct MI300X — including 64-lane `__shfl_down` & CDNA3 `__builtin_amdgcn_mfma_f32_16x16x16bf16_1k` Matrix Cores)

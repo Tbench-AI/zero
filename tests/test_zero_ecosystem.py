@@ -263,7 +263,7 @@ def test_zero_pkg_init_install_list_and_tamper_refusal(tmp_path: Path) -> None:
     proj = tmp_path / "my_kernels"
     assert cli_main(["pkg", "init", "my-attn", "--dir", str(proj)]) == 0
     toml_txt = (proj / "zero.toml").read_text(encoding="utf-8")
-    assert 'name = "my-attn"' in toml_txt and 'license = "Apache-2.0"' in toml_txt
+    assert 'name = "my-attn"' in toml_txt and 'license = "LicenseRef-Apache-2.0-NC"' in toml_txt
 
     # 2. Build, pack, install into isolated registry + zero.lock.json, and list
     bld = tmp_path / "swiglu_pkg"

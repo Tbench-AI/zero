@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 """Tbench Zero: formally verified multi-vendor GPU kernel language & AI compute stack."""
 
 from __future__ import annotations

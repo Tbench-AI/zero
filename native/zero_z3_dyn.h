@@ -1,10 +1,10 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /*
  * Tbench Zero — Native Dynamic libz3 Loader (zero Python dependency)
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache 2.0-NC License (LicenseRef-Apache-2.0-NC).
  *
  * Dynamically loads libz3.dll (Windows), libz3.dylib (macOS), or libz3.so (Linux)
  * at runtime via LoadLibraryA / dlopen so `zeroc` stays a standalone native C11 binary

@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 # Tbench Zero Stage-3 Full Self-Hosting Compiler (`compiler/zero_stage3.zero`)
 # Written 100% in Tbench Zero. Compiled natively by `zeroc` with ZERO Python runtime.
 #

@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /* Tbench Zero Native Standard Library Implementation (Apache-2.0) */
 #define _POSIX_C_SOURCE 200809L

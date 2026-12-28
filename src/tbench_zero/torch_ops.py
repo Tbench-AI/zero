@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 """Drop-in zero-copy PyTorch (`torch.library.custom_op` + `torch.compile`) integration for Tbench Zero.
 
 Every `.zero` kernel is formally proved via Z3 BEFORE any shared library or CUDA/ROCm

@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /*
  * Tbench Zero — Native Stage-2 Multi-Vendor Codegen (Zero Python Runtime)
@@ -12,7 +12,7 @@
  *   5. Full Apple Silicon Metal Shading Language 3.1 (`.metal`) with simdgroup reductions
  *   6. Full Vulkan GLSL 4.50 -> SPIR-V compute shaders (`.comp`) with tree reductions & packed bf16/fp16
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache 2.0-NC License (LicenseRef-Apache-2.0-NC).
  */
 
 #include "zero_ast.h"
@@ -1939,7 +1939,7 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     int w = t->subgroup_width;
     int64_t bt = k->block[0] * (k->n_block > 1 ? k->block[1] : 1);
 
-    fprintf(out, "/* Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python) */\n");
+    fprintf(out, "/* Generated natively by Tbench Zero Stage-2 zeroc (Apache 2.0-NC, zero Python) */\n");
     fprintf(out, "/* Kernel: %s | Target: %s (%s) | Subgroup: %d */\n\n", k->name, t->id, t->arch, w);
     fprintf(out, "%s\n%s#include <math.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n",
             is_cuda ? "#include <cuda_runtime.h>" : "#include <hip/hip_runtime.h>",
@@ -2490,7 +2490,7 @@ bool zc_emit_kernel_metal(const zc_module_t *mod, const zc_kernel_t *k, const zc
     bool has_scalars = false;
     for (int i = 0; i < k->n_params; ++i) if (k->params[i].access == ZACC_NONE) has_scalars = true;
 
-    fprintf(out, "// Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python)\n");
+    fprintf(out, "// Generated natively by Tbench Zero Stage-2 zeroc (Apache 2.0-NC, zero Python)\n");
     fprintf(out, "// Kernel: %s | Target: %s (Apple Silicon Metal 3.1)\n\n#include <metal_stdlib>\n%susing namespace metal;\n\n",
             k->name, t->id, (k->uses_tile_mma || k->uses_tile_mma64x128) ? "#include <metal_simdgroup_matrix>\n" : "");
     fputs("inline float zero_v4_max_elem(float4 v) { return metal::fmax(metal::fmax(v.x, v.y), metal::fmax(v.z, v.w)); }\n"
@@ -2901,7 +2901,7 @@ bool zc_emit_kernel_vulkan(const zc_module_t *mod, const zc_kernel_t *k, const z
     for (int i = 0; i < k->n_params; ++i) if (k->params[i].access == ZACC_NONE) has_scalars = true;
     bool has_16b_sc = has_16b_scalar_store_stmts(k, k->body, k->n_body);
 
-    fprintf(out, "#version 450\n// Generated natively by Tbench Zero Stage-2 zeroc (Apache-2.0, zero Python)\n");
+    fprintf(out, "#version 450\n// Generated natively by Tbench Zero Stage-2 zeroc (Apache 2.0-NC, zero Python)\n");
     fprintf(out, "// Kernel: %s | Target: %s (Vulkan GLSL 4.50 -> SPIR-V)\n\n", k->name, t->id);
     if (k->uses_block_sum || k->uses_block_max) {
         fputs("#extension GL_KHR_shader_subgroup_basic : enable\n#extension GL_KHR_shader_subgroup_arithmetic : enable\n\n", out);

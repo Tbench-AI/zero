@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /*
  * Tbench Zero — Native Stage-2 Compiler AST & IR Definitions
@@ -9,7 +9,7 @@
  *             `launch`, native tensors, `StrBuf`, `IVec`, file/CLI I/O)
  *   - Tier 2: Verified `@kernel` Accelerator Subset (Z3-proved CUDA/HIP/Metal/Vulkan/C11)
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache 2.0-NC License (LicenseRef-Apache-2.0-NC).
  */
 
 #ifndef ZERO_AST_H

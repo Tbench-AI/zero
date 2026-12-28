@@ -2,7 +2,7 @@
 
 **Write an AI/GPU kernel once. Prove memory bounds, alignment, integer safety, numerical preconditions, barrier uniformity, and shared-memory race freedom before launch. Compile cleanly to zero-dependency NVIDIA CUDA, AMD ROCm HIP, Apple Silicon Metal, Vulkan SPIR-V, and portable CPU C11.**
 
-Zero (`tbench-zero` v0.6.1) is an Apache-2.0 two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90`/`sm_90a` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
+Zero (`tbench-zero` v0.6.1) is a source-available Apache 2.0-NC (`LicenseRef-Apache-2.0-NC`) two-tier native AI/GPU language, standalone C11 + `libz3` AOT compiler (`native/zeroc`), and 6-layer open-source compute ecosystem targeting **NVIDIA** (`sm_90`/`sm_90a` H100, `sm_100` B200), **AMD** (`gfx942` MI300X), **Apple Silicon** (`metal:apple`), **Vulkan GPUs** (`vulkan:spirv` 1.2 subgroups), and **CPUs** (`cpu:c11`) without single-vendor lock-in.
 
 > **Live Benchmarks & Releases:** [tbench.in/zero](https://tbench.in/zero) · [H100 Benchmark Deep-Dive](https://tbench.in/blog/tbench-zero-v06-physical-h100-benchmarks) · [v0.6.1 Prebuilt Binaries (Linux / macOS / Windows)](https://github.com/Tbench-AI/zero/releases/tag/v0.6.1) · [Raw H100 JSON](benchmarks/results_h100.json)
 
@@ -261,7 +261,7 @@ NVIDIA **H100 80GB HBM3** measurements are published live above ([`benchmarks/re
 
 ## Where We Need Help (Contributors Welcome)
 
-Zero is Apache-2.0 and built in the open. We actively welcome contributors across GPU performance engineering, formal verification, runtime systems, and hardware benchmarking ([browse all issues](https://github.com/Tbench-AI/zero/issues) · [join Discussions](https://github.com/Tbench-AI/zero/discussions)):
+Zero is licensed under Apache 2.0-NC (source-available, Apache-2.0 terms with Section 10 No Claude exclusion; not OSI-approved open source) and built in the open. We actively welcome contributors across GPU performance engineering, formal verification, runtime systems, and hardware benchmarking ([browse all issues](https://github.com/Tbench-AI/zero/issues) · [join Discussions](https://github.com/Tbench-AI/zero/discussions)):
 
 - **Physical Silicon Benchmarks ([Issue #2](https://github.com/Tbench-AI/zero/issues/2)):** Run our zero-mock harnesses on **AMD Instinct MI300X / MI325X (`hip_bench.hip`)**, **NVIDIA Blackwell B200 (`cuda_bench.cu`)**, **Apple M3/M4 (`metal_bench.mm`)**, and **Vulkan 1.2 GPUs** and PR the raw JSON output.
 - **Peak Roofline GEMM & Attention (`v0.7.0`):** 2-warpgroup `128x256` Hopper WGMMA + TMA (`cp.async.bulk.tensor`) + L2 CTA swizzling ([Issue #6](https://github.com/Tbench-AI/zero/issues/6)), plus Tensor/Matrix Core lowering for `flash_attn_v2` (GQA/MLA & PagedAttention).
@@ -275,12 +275,12 @@ Zero is Apache-2.0 and built in the open. We actively welcome contributors acros
 
 | Repository | Focus | License | Live Page |
 | --- | --- | --- | --- |
-| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache-2.0 | [tbench.in/zero](https://tbench.in/zero) |
-| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache-2.0 | [relay.tbench.in](https://relay.tbench.in) |
-| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache-2.0 | [redbox.tbench.in](https://redbox.tbench.in) |
+| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache 2.0-NC | [tbench.in/zero](https://tbench.in/zero) |
+| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache 2.0-NC | [relay.tbench.in](https://relay.tbench.in) |
+| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache 2.0-NC | [redbox.tbench.in](https://redbox.tbench.in) |
 
 ---
 
 ## License & Trademarks
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for mandatory attribution and [TRADEMARKS.md](TRADEMARKS.md) for Tbench Inc. trademark rules.
+Licensed under the [Apache 2.0-NC License](LICENSE) (`LicenseRef-Apache-2.0-NC`, source-available: Apache-2.0 terms with Section 10 No Claude exclusion, not OSI-approved open source). See [NOTICE](NOTICE) for mandatory attribution and [TRADEMARKS.md](TRADEMARKS.md) for Tbench Inc. trademark rules.

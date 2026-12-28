@@ -7,7 +7,7 @@ name = "tbench-zero"
 version = "0.6.1"
 description = "Formally verified multi-vendor GPU kernel language compiling to NVIDIA CUDA, AMD ROCm HIP, Apple Metal, Vulkan SPIR-V, and CPU C11."
 readme = "README.md"
-license = "Apache-2.0"
+license = "LicenseRef-Apache-2.0-NC"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Tbench Inc.", email = "support@tbench.in" }]
 requires-python = ">=3.11"

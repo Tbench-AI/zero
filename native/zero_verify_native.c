@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /*
  * Tbench Zero — Native C11 Formal Verifier (Direct libz3 SMT-LIB2 + Outward IEEE-754 f32 Intervals)
@@ -17,7 +17,7 @@
  *   - Z1302: exp overflow (> 88.0), log (<= 0.0), sqrt (< 0.0) domain freedom
  *   - Z0032: nested block_sum/block_max rejection
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache 2.0-NC License (LicenseRef-Apache-2.0-NC).
  */
 
 #include "zero_ast.h"

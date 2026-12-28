@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 """Whitelist AST parser, name/type checker, and IR lowering for Tbench Zero.
 
 Zero `.zero` files are NEVER executed through Python's `eval`, `exec`, or module importer.

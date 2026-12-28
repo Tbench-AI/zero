@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  *
  * Tbench Zero — Stage-2 Standalone Native Compiler CLI (`zeroc`)
  * Zero Python dependency. Links libz3 dynamically at runtime, proves all 5 verification passes
@@ -16,7 +16,7 @@
  *   zeroc run     <file.zero> [--cc <compiler>] [--runtime <dir>] [--z3 <libz3>] [-- <prog_args...>]
  *   zeroc replay  <file.smt2> [--z3 <libz3>]
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache 2.0-NC License (LicenseRef-Apache-2.0-NC).
  */
 
 #include "zero_ast.h"

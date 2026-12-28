@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 # One-command installer for standalone native Tbench Zero (`zeroc`, zero Python runtime).
 set -eu
 

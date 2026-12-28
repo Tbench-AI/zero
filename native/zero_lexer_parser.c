@@ -1,13 +1,13 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /*
  * Tbench Zero — Native Stage-1 Hand-Written Lexer & Recursive-Descent Parser (C11)
  * Parses both Tier-1 Zero Host Language (`fn`, `struct`, `let`, `var`, `launch`, `while`, `for`)
  * and Tier-2 Verified `@kernel` definitions with zero Python dependency.
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache 2.0-NC License (LicenseRef-Apache-2.0-NC).
  */
 
 #include "zero_ast.h"

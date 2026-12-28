@@ -4,7 +4,7 @@
   "description": "Live Z3 formal verification diagnostics and syntax support for .zero GPU kernel files (CUDA, AMD ROCm HIP, Apple Metal, Vulkan SPIR-V, CPU C11).",
   "version": "0.2.0",
   "publisher": "tbench-ai",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "vscode": "^1.85.0"
   },

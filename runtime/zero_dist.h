@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Tbench Inc.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
  */
 /* Tbench Zero Live Multi-Vendor / Multi-GPU Collective Runtime (Pure C11, Apache-2.0)
  *

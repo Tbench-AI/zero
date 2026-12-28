@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 """Reference phase-based workgroup interpreter + native C11 ctypes runner for differential testing."""
 
 from __future__ import annotations

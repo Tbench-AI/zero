@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 """Deterministic RLVR proof-oracle SDK (`zero eval`) for AI-generated GPU kernels.
 
 Evaluates a candidate `.zero` kernel source string and returns a structured, machine-readable

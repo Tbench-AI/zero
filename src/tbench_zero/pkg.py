@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 """Proof-carrying package manager (`zero pkg init | pack | verify | install | list`).
 
 Packages a `.zero` kernel alongside its `zero.toml` manifest, SHA-256 digests, generated
@@ -40,7 +40,7 @@ def init_package(name: str, directory: Path | None = None, *, entry: str = "kern
         "[package]\n"
         f'name = "{clean}"\n'
         'version = "0.1.0"\n'
-        'license = "Apache-2.0"\n'
+        'license = "LicenseRef-Apache-2.0-NC"\n'
         f'zero_compiler = "{__version__}"\n'
         f'entry = "{entry}"\n'
         'targets = ["cuda:sm90", "cuda:sm100", "hip:gfx942", "metal:apple", "vulkan:spirv", "cpu:c11"]\n\n'

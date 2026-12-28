@@ -1,5 +1,5 @@
 # Copyright 2026 Tbench Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
 # One-command Windows installer for standalone native Tbench Zero (`zeroc.exe`).
 $ErrorActionPreference = "Stop"
 
