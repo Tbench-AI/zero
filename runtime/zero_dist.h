@@ -32,6 +32,18 @@ typedef enum {
     ZERO_COLL_BARRIER       = 4
 } zero_coll_op_t;
 
+typedef enum {
+    ZERO_TRANSPORT_AUTO = 0,
+    ZERO_TRANSPORT_TCP  = 1,
+    ZERO_TRANSPORT_NCCL = 2,
+    ZERO_TRANSPORT_RCCL = 3
+} zero_dist_transport_t;
+
+/* Probe runtime availability of libnccl.so / librccl.so via dlopen (no link-time dep).
+ * Falls back cleanly to ZERO_TRANSPORT_TCP when GPU collective libraries are absent. */
+zero_dist_transport_t zero_dist_probe_transport(zero_dist_transport_t requested);
+const char *zero_dist_transport_name(zero_dist_transport_t transport);
+
 typedef struct zero_dist_server zero_dist_server_t;
 
 /* Start a multi-threaded TCP collective coordinator for `world_size` workers.
