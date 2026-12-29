@@ -254,7 +254,40 @@ def test_zero_lsp_live_diagnostics_and_jsonrpc_protocol() -> None:
             "params": {"textDocument": {"uri": "file:///unsafe_bounds.zero", "text": bad_src}},
         },
     )
-    _write_lsp_message(in_buf, {"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": {}})
+    _write_lsp_message(
+        in_buf,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": "file:///unsafe_bounds.zero"},
+                "context": {"diagnostics": diags},
+            },
+        },
+    )
+    good_src = (KERNELS_DIR / "add_rms.zero").read_text(encoding="utf-8")
+    _write_lsp_message(
+        in_buf,
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": "file:///add_rms.zero", "text": good_src}},
+        },
+    )
+    _write_lsp_message(
+        in_buf,
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": {"uri": "file:///add_rms.zero"},
+                "position": {"line": 4, "character": 12},
+            },
+        },
+    )
+    _write_lsp_message(in_buf, {"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}})
     _write_lsp_message(in_buf, {"jsonrpc": "2.0", "method": "exit"})
     in_buf.seek(0)
 
@@ -262,8 +295,13 @@ def test_zero_lsp_live_diagnostics_and_jsonrpc_protocol() -> None:
     assert rc == 0
     raw_out = out_buf.getvalue().decode("utf-8")
     assert "tbench-zero-lsp" in raw_out
+    assert "hoverProvider" in raw_out
+    assert "codeActionProvider" in raw_out
     assert "publishDiagnostics" in raw_out
     assert "Z1001" in raw_out
+    assert "requires(" in raw_out
+    assert "Static shared / LDS bytes" in raw_out
+    assert "cuda:sm90" in raw_out and "metal:apple" in raw_out
 
 
 def test_zero_eval_sdk_and_bench_and_pkg_bundle(tmp_path: Path) -> None:
