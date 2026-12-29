@@ -564,6 +564,91 @@ def _run_differential_for_kernel(
             notes.append(f"PASS adamw_step (N={N}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "geglu":
+            N = 300
+            gate = [rng.uniform(-4.0, 4.0) for _ in range(N)]
+            up = [rng.uniform(-2.0, 2.0) for _ in range(N)]
+            out = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_geglu_cpu")
+                co = (ctypes.c_float * N)()
+                rc = fn(N, (ctypes.c_float * N)(*gate), (ctypes.c_float * N)(*up), co)
+                if rc != 0:
+                    return False, notes + [f"FAIL geglu rc={rc}"]
+                out = list(co)
+            else:
+                simulate_kernel(k, {"N": N, "gate": gate, "up": up, "out": out}, subgroup_width=subgroup_width)
+            ref = [(g / (1.0 + math.exp(-1.702 * g))) * u for g, u in zip(gate, up, strict=True)]
+            err = max(abs(a - b) for a, b in zip(out, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL geglu max_abs_err={err:.3e}"]
+            notes.append(f"PASS geglu (N={N}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "layernorm":
+            N, D, eps = 2, 256, 1e-5
+            x = [rng.uniform(-2.0, 2.0) for _ in range(N * D)]
+            w = [rng.uniform(0.5, 1.5) for _ in range(D)]
+            bias = [rng.uniform(-0.5, 0.5) for _ in range(D)]
+            y = [0.0] * (N * D)
+            if lib is not None:
+                fn = getattr(lib, "zero_layernorm_cpu")
+                cy = (ctypes.c_float * (N * D))()
+                rc = fn(
+                    N,
+                    D,
+                    eps,
+                    (ctypes.c_float * (N * D))(*x),
+                    (ctypes.c_float * D)(*w),
+                    (ctypes.c_float * D)(*bias),
+                    cy,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL layernorm rc={rc}"]
+                y = list(cy)
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "eps": eps, "x": x, "w": w, "bias": bias, "y": y}, subgroup_width=subgroup_width)
+            worst = 0.0
+            for r in range(N):
+                row = x[r * D : (r + 1) * D]
+                mu = sum(row) / D
+                var = sum((v - mu) ** 2 for v in row) / D
+                inv = 1.0 / math.sqrt(var + eps)
+                for j in range(D):
+                    ref = ((row[j] - mu) * inv) * w[j] + bias[j]
+                    worst = max(worst, abs(y[r * D + j] - ref))
+            if worst > 1e-4:
+                return False, notes + [f"FAIL layernorm max_abs_err={worst:.3e}"]
+            notes.append(f"PASS layernorm (N={N}, D={D}, max_abs_err={worst:.3e})")
+            return True, notes
+
+        if k.name == "cross_entropy":
+            N, D = 2, 256
+            logits = [rng.uniform(-3.0, 3.0) for _ in range(N * D)]
+            targets = [0.0] * (N * D)
+            targets[0 * D + 7] = 1.0
+            targets[1 * D + 131] = 1.0
+            loss = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_cross_entropy_cpu")
+                cl = (ctypes.c_float * N)()
+                rc = fn(N, D, (ctypes.c_float * (N * D))(*logits), (ctypes.c_float * (N * D))(*targets), cl)
+                if rc != 0:
+                    return False, notes + [f"FAIL cross_entropy rc={rc}"]
+                loss = list(cl)
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "logits": logits, "targets": targets, "loss": loss}, subgroup_width=subgroup_width)
+            worst = 0.0
+            for r, tgt in ((0, 7), (1, 131)):
+                row = logits[r * D : (r + 1) * D]
+                m = max(row)
+                lse = m + math.log(sum(math.exp(v - m) for v in row))
+                worst = max(worst, abs(loss[r] - (-(row[tgt] - lse))))
+            if worst > 1e-4:
+                return False, notes + [f"FAIL cross_entropy max_abs_err={worst:.3e}"]
+            notes.append(f"PASS cross_entropy (N={N}, D={D}, max_abs_err={worst:.3e})")
+            return True, notes
+
         if k.name == "moe_topk_router":
             N, E, K, eps = 4, 8, 2, 1e-6
             logits = [rng.uniform(-4.0, 4.0) for _ in range(N * E)]
