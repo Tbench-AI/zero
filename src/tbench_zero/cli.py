@@ -564,6 +564,67 @@ def _run_differential_for_kernel(
             notes.append(f"PASS adamw_step (N={N}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name in ("paged_kv_append", "paged_kv_append_bf16"):
+            is_bf16 = k.name == "paged_kv_append_bf16"
+            NUM_TOKENS, NUM_BLOCKS, PHYS_BLOCK_BASE, SLOT_OFFSET = 20, 4, 1, 5
+            HEAD_DIM, BLOCK_SIZE = 64, 16
+            BLOCK_STRIDE = BLOCK_SIZE * HEAD_DIM
+            K_raw = [rng.uniform(-4.0, 4.0) for _ in range(NUM_TOKENS * HEAD_DIM)]
+            V_raw = [rng.uniform(-4.0, 4.0) for _ in range(NUM_TOKENS * HEAD_DIM)]
+            K_in = [f32_to_bf16_u16(v) for v in K_raw] if is_bf16 else K_raw
+            V_in = [f32_to_bf16_u16(v) for v in V_raw] if is_bf16 else V_raw
+            K_cache = [0 if is_bf16 else 0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            V_cache = [0 if is_bf16 else 0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            if lib is not None:
+                fn = getattr(lib, f"zero_{k.name}_cpu")
+                ct = ctypes.c_uint16 if is_bf16 else ctypes.c_float
+                ck_in = (ct * len(K_in))(*K_in)
+                cv_in = (ct * len(V_in))(*V_in)
+                ck_out = (ct * len(K_cache))(*K_cache)
+                cv_out = (ct * len(V_cache))(*V_cache)
+                rc = fn(NUM_TOKENS, NUM_BLOCKS, PHYS_BLOCK_BASE, SLOT_OFFSET, ck_in, cv_in, ck_out, cv_out)
+                if rc != 0:
+                    return False, notes + [f"FAIL {k.name} rc={rc}"]
+                K_cache = list(ck_out)
+                V_cache = list(cv_out)
+            else:
+                simulate_kernel(
+                    k,
+                    {
+                        "NUM_TOKENS": NUM_TOKENS,
+                        "NUM_BLOCKS": NUM_BLOCKS,
+                        "PHYS_BLOCK_BASE": PHYS_BLOCK_BASE,
+                        "SLOT_OFFSET": SLOT_OFFSET,
+                        "K_new": K_in,
+                        "V_new": V_in,
+                        "K_cache": K_cache,
+                        "V_cache": V_cache,
+                    },
+                    subgroup_width=subgroup_width,
+                )
+            ref_k = [0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            ref_v = [0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            for tok in range(NUM_TOKENS):
+                lin = SLOT_OFFSET + tok
+                pb = PHYS_BLOCK_BASE + (lin // BLOCK_SIZE)
+                sib = lin % BLOCK_SIZE
+                for d in range(HEAD_DIM):
+                    src = tok * HEAD_DIM + d
+                    dst = pb * BLOCK_STRIDE + sib * HEAD_DIM + d
+                    ref_k[dst] = bf16_u16_to_f32(K_in[src]) if is_bf16 else K_in[src]
+                    ref_v[dst] = bf16_u16_to_f32(V_in[src]) if is_bf16 else V_in[src]
+            got_k = [bf16_u16_to_f32(v) for v in K_cache] if is_bf16 else K_cache
+            got_v = [bf16_u16_to_f32(v) for v in V_cache] if is_bf16 else V_cache
+            worst = max(
+                max(abs(a - b) for a, b in zip(got_k, ref_k, strict=True)),
+                max(abs(a - b) for a, b in zip(got_v, ref_v, strict=True)),
+            )
+            tol = 2.5e-2 if is_bf16 else 1e-6
+            if worst > tol:
+                return False, notes + [f"FAIL {k.name} max_abs_err={worst:.3e}"]
+            notes.append(f"PASS {k.name} (tokens={NUM_TOKENS}, blocks={NUM_BLOCKS}, max_abs_err={worst:.3e})")
+            return True, notes
+
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
         return True, notes
     finally:

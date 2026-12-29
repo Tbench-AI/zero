@@ -1,0 +1,35 @@
+# Verified vLLM/SGLang-style Paged KV-Cache Append Kernel (f32)
+# Uses aligned vectorized load4/store4 and proves physical-block and slot-offset bounds (Z1001)
+# and i64 overflow safety (Z1002) across all 6 hardware targets.
+
+HEAD_DIM: const = 64
+BLOCK_SIZE: const = 16
+BLOCK_STRIDE: const = 1024
+T: const = 16
+
+@kernel(grid=(NUM_TOKENS,), block=(T,))
+def paged_kv_append(
+    NUM_TOKENS: dim,
+    NUM_BLOCKS: dim,
+    PHYS_BLOCK_BASE: dim,
+    SLOT_OFFSET: dim,
+    K_new: In[f32, NUM_TOKENS, HEAD_DIM],
+    V_new: In[f32, NUM_TOKENS, HEAD_DIM],
+    K_cache: Out[f32, NUM_BLOCKS, BLOCK_STRIDE],
+    V_cache: Out[f32, NUM_BLOCKS, BLOCK_STRIDE],
+):
+    requires(NUM_TOKENS > 0 and NUM_TOKENS <= 4096)
+    requires(NUM_BLOCKS > 0 and NUM_BLOCKS <= 4096)
+    requires(SLOT_OFFSET >= 0 and SLOT_OFFSET < BLOCK_SIZE)
+    requires(PHYS_BLOCK_BASE >= 0)
+    requires(PHYS_BLOCK_BASE + ((SLOT_OFFSET + NUM_TOKENS - 1) // BLOCK_SIZE) < NUM_BLOCKS)
+    requires(bounded(K_new, 32.0) and bounded(V_new, 32.0))
+    tok = bid(0)
+    t = tid(0)
+    col_off = t * 4
+    linear_slot = SLOT_OFFSET + tok
+    phys_block = PHYS_BLOCK_BASE + (linear_slot // BLOCK_SIZE)
+    slot_in_block = linear_slot % BLOCK_SIZE
+    cache_col = slot_in_block * HEAD_DIM + col_off
+    store4(K_cache, phys_block, cache_col, load4(K_new, tok, col_off))
+    store4(V_cache, phys_block, cache_col, load4(V_new, tok, col_off))
