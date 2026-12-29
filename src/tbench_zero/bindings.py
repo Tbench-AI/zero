@@ -64,6 +64,7 @@ def emit_pytorch_cpp(kernel: KernelIR) -> str:
         "#include <torch/extension.h>",
         "#include <ATen/cuda/CUDAContext.h>",
         "",
+        f'extern "C" int zero_launch_{kernel.name}({c_sig}, cudaStream_t stream);',
         f'extern "C" int {kernel.name}_launch_stream({c_sig}, cudaStream_t stream);',
         "",
         f"{ret_type} zero_{kernel.name}_forward({', '.join(py_params)}) {{",
