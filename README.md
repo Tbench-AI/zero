@@ -55,6 +55,13 @@ Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.c
 | **5. `zero-dist` Heterogeneous GPU Pooling** | `zero plan`, `runtime/zero_dist.c`, `tbench_zero.dist` | Pools mixed NVIDIA + AMD + Apple + Vulkan clusters via capacity-weighted micro-batching, VRAM-bounded asymmetric pipeline partitioning, live multi-worker C11 TCP All-Reduce/Broadcast/Barrier, and DiLoCo outer Nesterov sync |
 | **6. AI-Agent DX, LSP & Proof Bundles** | `AGENTS.md`, `SKILL.md`, `zero lsp`, `zero pkg` | Machine-readable `--json` diagnostics (`Z1001`–`Z1502`) with `verify_ms` timing for AI coding loops, VS Code / Cursor LSP (`editors/vscode/`), RLVR proof-oracle SDK, and SHA-256 + live Z3 `.smt2` proof bundles |
 
+### v0.7.0 Additions (Consumer GPUs, Quantization Proofs & AOT Tile Autotuner)
+
+- **Consumer & Workstation CUDA Targets (`src/tbench_zero/targets.py`):** Added `cuda:sm86` (RTX 3090/3080/A6000 Ampere) and `cuda:sm89` (RTX 4090/L4/L40S Ada Lovelace) alongside the existing 6 default targets (`--target cuda:consumer` or `--target all-extended`).
+- **Quantized Tensor Profiles & Safety Verifier (`src/tbench_zero/quant.py`):** Added bit-exact OCP `fp8_e4m3`, `fp8_e5m2`, signed `int4` nibble packing, and GGML-layout `q4_k` (256 weights = 144 B) helpers plus `zero quant-check` (proves overflow, pack alignment, shared-memory footprint, and F32 accumulator bounds via Z3 when installed or exact analytical interval arithmetic otherwise).
+- **AOT Tile Autotuner (`src/tbench_zero/autotune.py`):** Added `zero autotune --target <id> --m M --n N --k K --dtype <dt>` to filter illegal tiles by hardware shared-memory/thread/subgroup constraints and rank legal candidates using a transparent analytical roofline proxy (no unverified GPU timing claims).
+- **Portable Inference Demo (`examples/zero_infer_demo.zero`):** Standalone fused residual-scale kernel verifying across consumer and datacenter targets.
+
 ---
 
 ## Compiler Architecture

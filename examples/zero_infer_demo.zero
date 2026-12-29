@@ -1,0 +1,17 @@
+# Tbench Zero v0.7.0 portable residual-add + SwiGLU-ready inference demo kernel.
+# Verifies cleanly across consumer (cuda:sm86, cuda:sm89) and datacenter targets:
+#   zero check examples/zero_infer_demo.zero --target all-extended
+BLOCK: const = 256
+
+@kernel(grid=(ceildiv(N, BLOCK),), block=(BLOCK,))
+def residual_scale_demo(
+    N: dim,
+    x: In[f32, N],
+    r: In[f32, N],
+    alpha: f32,
+    y: Out[f32, N],
+):
+    requires(N > 0 and bounded(x, 16.0) and bounded(r, 16.0))
+    idx = bid(0) * BLOCK + tid(0)
+    if idx < N:
+        y[idx] = x[idx] + alpha * r[idx]
