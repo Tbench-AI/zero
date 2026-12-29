@@ -1,0 +1,43 @@
+# Verified Batched Multi-Head Causal FlashAttention-2 with First-Class 4D Tensors [B, H, S, D]
+# Demonstrates first-class 4D indexing `Q[b, h, qi, d]` and `load4(Q, b, h, qi, k_off)` with
+# Z3 proofs of per-axis bounds (Z1001), 4D symbolic stride i64 overflow freedom (Z1002),
+# 16-byte vec4 alignment (Z1201), and overflow-free online-softmax arithmetic (Z1301/Z1302).
+
+HEAD_DIM: const = 64
+
+@kernel(grid=(B * H, S), block=(HEAD_DIM,))
+def flash_attn_batched(
+    B: dim,
+    H: dim,
+    S: dim,
+    scale: f32,
+    Q: In[f32, B, H, S, HEAD_DIM],
+    K: In[f32, B, H, S, HEAD_DIM],
+    V: In[f32, B, H, S, HEAD_DIM],
+    O: Out[f32, B, H, S, HEAD_DIM],
+):
+    requires(B > 0 and B <= 64)
+    requires(H > 0 and H <= 64)
+    requires(S > 0 and S <= 2048)
+    requires(isfinite(scale) and scale > 0.0 and scale <= 0.125)
+    requires(bounded(Q, 2.0) and bounded(K, 2.0) and bounded(V, 16.0))
+    bh = bid(0)
+    b = bh // H
+    h = bh % H
+    qi = bid(1)
+    d = tid(0)
+    m_prev = -32.0
+    l_acc = 0.0
+    out_acc = 0.0
+    for kj in range(0, qi + 1, 1):
+        dot_qk = 0.0
+        for k_off in range(0, HEAD_DIM, 4):
+            dot_qk = dot_qk + dot4(load4(Q, b, h, qi, k_off), load4(K, b, h, kj, k_off))
+        score = dot_qk * scale
+        m_old = m_prev
+        m_prev = max(m_prev, score)
+        alpha = exp(min(m_old - m_prev, 0.0))
+        p_w = exp(min(score - m_prev, 0.0))
+        l_acc = l_acc * alpha + p_w
+        out_acc = out_acc * alpha + p_w * V[b, h, kj, d]
+    O[b, h, qi, d] = out_acc / l_acc

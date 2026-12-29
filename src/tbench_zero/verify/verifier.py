@@ -1469,6 +1469,44 @@ def verify_kernel(
                     )
                 )
 
+        # Pass B2: Symbolic multi-dimensional stride/offset i64 overflow check for 3D/4D+ tensors
+        if tp.rank >= 3:
+            lin_stride = idx_z3[0]
+            for ax in range(1, tp.rank):
+                lin_stride = lin_stride * dims_z3[ax] + idx_z3[ax]
+            extra_tail = (vec_width - 1) if vec_width > 1 else 0
+            byte_off = (lin_stride + extra_tail) * tp.elem_bytes
+            qname = _next_q(f"stride_ovf_{tensor_name}")
+            st, witness, smt2 = check_unsat_or_witness(
+                z3,
+                base_constraints + path_z3 + [z3.Or(lin_stride < 0, byte_off > _I64_MAX)],
+                tracked_ints,
+                minimize_keys=min_dims,
+                timeout_ms=timeout_ms,
+                obligation_name=qname,
+            )
+            smt_queries[qname] = smt2
+            if st == "sat":
+                global_bounds_ok = False
+                diagnostics.append(
+                    Diagnostic(
+                        code="Z1002",
+                        category="overflow",
+                        message=(
+                            f"Multi-dimensional linear stride byte offset on rank-{tp.rank} tensor `{tensor_name}` "
+                            "may overflow signed 64-bit integer range."
+                        ),
+                        span=span,
+                        details={
+                            "tensor": tensor_name,
+                            "shape": f"[{', '.join(d.format() for d in tp.shape)}]",
+                            "rank": tp.rank,
+                        },
+                        counterexample=witness,
+                        help="Add upper bounds on batch/head/sequence dimensions in `requires(...)` so the strided offset fits in i64.",
+                    )
+                )
+
         # Pass C: 16-byte vector alignment check for load4/store4
         if vec_width == 4:
             lin_off = idx_z3[0]
