@@ -18,7 +18,9 @@ from typing import Any
 
 from . import __version__
 from .autodiff import synthesize_backward_kernel
+from .autotune import autotune_tiles
 from .bench import benchmark_kernel_file
+from .quant import verify_quant_contract
 from .bindings import generate_bindings
 from .codegen import (
     emit_abi_manifest,
@@ -916,6 +918,53 @@ def _cmd_pkg(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_quant_check(args: argparse.Namespace) -> int:
+    res = verify_quant_contract(
+        args.dtype,
+        input_bound=args.input_bound,
+        scale=args.scale,
+        block_k=args.block_k,
+        target=args.target,
+        f32_accum_limit=args.accum_limit,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    else:
+        status = "PASS" if res["passed"] else "FAIL"
+        sys.stdout.write(
+            f"ZERO  quant-check {res['dtype']} [{res['target']}] -> {status} "
+            f"(solver={res['solver']}, scaled_peak={res['scaled_peak']}/{res['max_abs']}, "
+            f"smem={res['staging_bytes']}/{res['shared_limit_bytes']} B)\n"
+        )
+        for err in res["errors"]:
+            sys.stdout.write(f"      {err}\n")
+    return 0 if res["passed"] else 1
+
+
+def _cmd_autotune(args: argparse.Namespace) -> int:
+    res = autotune_tiles(
+        args.target,
+        m=args.m,
+        n=args.n,
+        k=args.k,
+        dtype=args.dtype,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    else:
+        best = res["best"]
+        if not best:
+            sys.stdout.write(f"ZERO  autotune [{res['target']}] {res['dtype']}: NO LEGAL TILE\n")
+            return 1
+        sys.stdout.write(
+            f"ZERO  autotune [{res['target']}] {res['dtype']} ({args.m}x{args.n}x{args.k}) -> "
+            f"block={best['block_threads']} tile={best['tile_m']}x{best['tile_n']}x{best['tile_k']} "
+            f"stages={best['stages']} smem={best['smem_bytes']}B AI={best['arith_intensity_flops_per_byte']} "
+            f"({res['ranking_method']})\n"
+        )
+    return 0 if res["best"] is not None else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zero",
@@ -1027,6 +1076,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_pls = pkg_sub.add_parser("list", help="List installed proof-verified Zero packages from zero.lock.json.")
     p_pls.add_argument("--lockfile", help="Optional lockfile path (default: zero.lock.json).")
     p_pkg.set_defaults(func=_cmd_pkg)
+
+    p_qc = sub.add_parser("quant-check", help="Verify FP8 (e4m3/e5m2), INT4, or Q4_K quantization bounds, alignment, and SMEM budget.")
+    p_qc.add_argument("--dtype", choices=["fp8_e4m3", "fp8_e5m2", "int4", "q4_k"], required=True)
+    p_qc.add_argument("--input-bound", type=float, required=True)
+    p_qc.add_argument("--scale", type=float, required=True)
+    p_qc.add_argument("--block-k", type=int, default=256)
+    p_qc.add_argument("--target", default="cuda:sm89")
+    p_qc.add_argument("--accum-limit", type=float, default=1e6)
+    p_qc.add_argument("--json", action="store_true")
+    p_qc.set_defaults(func=_cmd_quant_check)
+
+    p_at = sub.add_parser("autotune", help="Filter and analytically rank legal tile configurations for consumer and datacenter GPUs.")
+    p_at.add_argument("--target", default="cuda:sm89")
+    p_at.add_argument("--m", type=int, default=2048)
+    p_at.add_argument("--n", type=int, default=2048)
+    p_at.add_argument("--k", type=int, default=2048)
+    p_at.add_argument("--dtype", choices=["f32", "bf16", "fp16", "fp8_e4m3", "fp8_e5m2", "int4", "q4_k"], default="bf16")
+    p_at.add_argument("--json", action="store_true")
+    p_at.set_defaults(func=_cmd_autotune)
 
     return parser
 
