@@ -31,5 +31,6 @@ def paged_kv_append(
     phys_block = PHYS_BLOCK_BASE + (linear_slot // BLOCK_SIZE)
     slot_in_block = linear_slot % BLOCK_SIZE
     cache_col = slot_in_block * HEAD_DIM + col_off
-    store4(K_cache, phys_block, cache_col, load4(K_new, tok, col_off))
-    store4(V_cache, phys_block, cache_col, load4(V_new, tok, col_off))
+    if phys_block < NUM_BLOCKS:
+        store4(K_cache, phys_block, cache_col, load4(K_new, tok, col_off))
+        store4(V_cache, phys_block, cache_col, load4(V_new, tok, col_off))
