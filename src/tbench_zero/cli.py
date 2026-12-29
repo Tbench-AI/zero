@@ -42,6 +42,7 @@ from .interpreter import (
 )
 from .ir import KernelIR, pretty_print_kernel
 from .lsp import run_lsp_server
+from .perf_gate import evaluate_perf_gate, parse_compiler_resource_log
 from .pkg import init_package, install_bundle, list_installed_packages, pack_bundle, verify_bundle
 from .targets import resolve_targets
 from .verify import verify_module
@@ -707,6 +708,34 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0 if res["reward"] >= 1.0 else 1
 
 
+def _cmd_perf_gate(args: argparse.Namespace) -> int:
+    log_text = Path(args.log).read_text(encoding="utf-8", errors="replace")
+    stats = parse_compiler_resource_log(log_text, backend=args.backend)
+    report = evaluate_perf_gate(
+        stats,
+        max_spill_bytes=args.max_spill_bytes,
+        max_registers=args.max_regs,
+        max_smem_bytes=args.max_smem,
+    )
+    if args.summary_out:
+        summary_path = Path(args.summary_out)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        with summary_path.open("a", encoding="utf-8") as fh:
+            fh.write(report["markdown_summary"] + "\n")
+    if args.format == "json":
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    elif args.format == "markdown":
+        sys.stdout.write(report["markdown_summary"])
+    else:
+        status = "PASS" if report["passed"] else "FAIL"
+        sys.stdout.write(
+            f"ZERO  perf-gate -> {status} ({report['kernels_parsed']} kernel(s), {report['violations_count']} violation(s))\n"
+        )
+        for v in report["violations"]:
+            sys.stdout.write(f"  FAIL {v['kernel']} [{v['arch']}]: {v['reason']}\n")
+    return 0 if report["passed"] else 1
+
+
 def _cmd_lsp(args: argparse.Namespace) -> int:
     return run_lsp_server(target_spec=args.target)
 
@@ -819,6 +848,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_lsp = sub.add_parser("lsp", help="Start the stdio JSON-RPC 2.0 Language Server for live Z3 IDE diagnostics.")
     p_lsp.add_argument("--target", default="cuda:sm90,hip:gfx942")
     p_lsp.set_defaults(func=_cmd_lsp)
+
+    p_pg = sub.add_parser("perf-gate", help="Parse ptxas -v / AMDGPU resource logs and fail on local-memory register spills.")
+    p_pg.add_argument("log", help="Path to nvcc -Xptxas -v or hipcc/AMDGPU resource log.")
+    p_pg.add_argument("--backend", choices=["auto", "ptxas", "amdgpu"], default="auto")
+    p_pg.add_argument("--max-spill-bytes", type=int, default=0)
+    p_pg.add_argument("--max-regs", type=int, default=None)
+    p_pg.add_argument("--max-smem", type=int, default=None)
+    p_pg.add_argument("--summary-out", default="", help="Optional path (e.g. $GITHUB_STEP_SUMMARY) to append Markdown summary.")
+    p_pg.add_argument("--format", choices=["text", "json", "markdown"], default="text")
+    p_pg.set_defaults(func=_cmd_perf_gate)
 
     p_pkg = sub.add_parser("pkg", help="Manage proof-carrying Zero kernel packages (init, pack, verify, install, list).")
     pkg_sub = p_pkg.add_subparsers(dest="pkg_cmd", required=True)
