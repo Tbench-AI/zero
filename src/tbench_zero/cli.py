@@ -701,6 +701,57 @@ def _run_differential_for_kernel(
             notes.append(f"PASS moe_topk_router (N={N}, E={E}, K={K}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "qk_norm":
+            N_ROWS, HEAD_DIM, eps = 4, 128, 1e-5
+            q_in = [rng.uniform(-2.0, 2.0) for _ in range(N_ROWS * HEAD_DIM)]
+            k_in = [rng.uniform(-2.0, 2.0) for _ in range(N_ROWS * HEAD_DIM)]
+            w_q = [rng.uniform(-1.5, 1.5) for _ in range(HEAD_DIM)]
+            w_k = [rng.uniform(-1.5, 1.5) for _ in range(HEAD_DIM)]
+            q_out = [0.0] * (N_ROWS * HEAD_DIM)
+            k_out = [0.0] * (N_ROWS * HEAD_DIM)
+            if lib is not None:
+                fn = getattr(lib, "zero_qk_norm_cpu")
+                cqo = (ctypes.c_float * len(q_out))()
+                cko = (ctypes.c_float * len(k_out))()
+                rc = fn(
+                    N_ROWS, HEAD_DIM, eps,
+                    (ctypes.c_float * len(q_in))(*q_in),
+                    (ctypes.c_float * len(k_in))(*k_in),
+                    (ctypes.c_float * len(w_q))(*w_q),
+                    (ctypes.c_float * len(w_k))(*w_k),
+                    cqo, cko,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL qk_norm rc={rc}"]
+                q_out, k_out = list(cqo), list(cko)
+            else:
+                simulate_kernel(
+                    k,
+                    {
+                        "N_ROWS": N_ROWS, "HEAD_DIM": HEAD_DIM, "eps": eps,
+                        "q_in": q_in, "k_in": k_in, "w_q": w_q, "w_k": w_k,
+                        "q_out": q_out, "k_out": k_out,
+                    },
+                    subgroup_width=subgroup_width,
+                )
+            ref_q = [0.0] * (N_ROWS * HEAD_DIM)
+            ref_k = [0.0] * (N_ROWS * HEAD_DIM)
+            for r in range(N_ROWS):
+                base = r * HEAD_DIM
+                q_inv = 1.0 / math.sqrt(sum(v * v for v in q_in[base : base + HEAD_DIM]) / HEAD_DIM + eps)
+                k_inv = 1.0 / math.sqrt(sum(v * v for v in k_in[base : base + HEAD_DIM]) / HEAD_DIM + eps)
+                for j in range(HEAD_DIM):
+                    ref_q[base + j] = (q_in[base + j] * q_inv) * w_q[j]
+                    ref_k[base + j] = (k_in[base + j] * k_inv) * w_k[j]
+            worst = max(
+                max(abs(a - b) for a, b in zip(q_out, ref_q, strict=True)),
+                max(abs(a - b) for a, b in zip(k_out, ref_k, strict=True)),
+            )
+            if worst > 1e-5:
+                return False, notes + [f"FAIL qk_norm max_abs_err={worst:.3e}"]
+            notes.append(f"PASS qk_norm (N_ROWS={N_ROWS}, HEAD_DIM={HEAD_DIM}, max_abs_err={worst:.3e})")
+            return True, notes
+
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
         return True, notes
     finally:
