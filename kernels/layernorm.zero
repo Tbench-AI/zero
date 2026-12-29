@@ -26,7 +26,7 @@ def layernorm(
         d = abs(x[r, b + t] - mu)
         local_var = local_var + d * d
     total_var = block_sum(local_var)
-    var = total_var / f32(D)
-    inv = 1.0 / sqrt(var + eps)
+    row_var = total_var / f32(D)
+    inv = 1.0 / sqrt(row_var + eps)
     for b in range(0, D, T):
         y[r, b + t] = ((x[r, b + t] - mu) * inv) * w[b + t] + bias[b + t]
