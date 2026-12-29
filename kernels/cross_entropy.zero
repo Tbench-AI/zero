@@ -1,0 +1,30 @@
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def cross_entropy(
+    N: dim,
+    D: dim,
+    logits: In[f32, N, D],
+    targets: In[f32, N, D],
+    loss: Out[f32, N],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % T == 0)
+    requires(bounded(logits, 32.0) and bounded(targets, 1.0))
+    r = bid(0)
+    t = tid(0)
+    local_max = logits[r, t]
+    for b in range(T, D, T):
+        local_max = max(local_max, logits[r, b + t])
+    m = block_max(local_max)
+    local_sum = 0.0
+    for b in range(0, D, T):
+        local_sum = local_sum + exp(min(logits[r, b + t] - m, 0.0))
+    denom = block_sum(local_sum)
+    lse = m + log(denom)
+    local_nll = 0.0
+    for b in range(0, D, T):
+        local_nll = local_nll - targets[r, b + t] * (logits[r, b + t] - lse)
+    row_loss = block_sum(local_nll)
+    if t == 0:
+        loss[r] = row_loss

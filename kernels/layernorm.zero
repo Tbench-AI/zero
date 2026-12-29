@@ -1,0 +1,32 @@
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def layernorm(
+    N: dim,
+    D: dim,
+    eps: f32,
+    x: In[f32, N, D],
+    w: In[f32, D],
+    bias: In[f32, D],
+    y: Out[f32, N, D],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % T == 0)
+    requires(isfinite(eps) and eps > 0.0 and eps <= 1.0)
+    requires(bounded(x, 64.0) and bounded(w, 64.0) and bounded(bias, 64.0))
+    r = bid(0)
+    t = tid(0)
+    local_sum = 0.0
+    for b in range(0, D, T):
+        local_sum = local_sum + x[r, b + t]
+    total_sum = block_sum(local_sum)
+    mu = total_sum / f32(D)
+    local_var = 0.0
+    for b in range(0, D, T):
+        d = abs(x[r, b + t] - mu)
+        local_var = local_var + d * d
+    total_var = block_sum(local_var)
+    var = total_var / f32(D)
+    inv = 1.0 / sqrt(var + eps)
+    for b in range(0, D, T):
+        y[r, b + t] = ((x[r, b + t] - mu) * inv) * w[b + t] + bias[b + t]
