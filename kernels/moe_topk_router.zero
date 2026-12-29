@@ -1,0 +1,59 @@
+# Verified Mixture-of-Experts (MoE) Top-K Router + Token Dispatch Kernel
+# Proves expert-index bounds (Z1001), shared-memory race freedom (Z1402),
+# barrier uniformity (Z1401), and strictly positive Top-K normalization denominator (Z1301/Z1302).
+
+T: const = 64
+
+@kernel(grid=(N,), block=(T,))
+def moe_topk_router(
+    N: dim,
+    E: dim,
+    K: dim,
+    eps: f32,
+    logits: In[f32, N, E],
+    expert_bias: In[f32, E],
+    routing_weights: Out[f32, N, E],
+    dispatch_mask: Out[f32, N, E],
+):
+    requires(N > 0 and N <= 65536)
+    requires(E > 0 and E <= T)
+    requires(K > 0 and K <= E)
+    requires(isfinite(eps) and eps >= 1e-6 and eps <= 1e-2)
+    requires(bounded(logits, 16.0) and bounded(expert_bias, 4.0))
+    tok = bid(0)
+    t = tid(0)
+    scores_sh = shared(f32, T)
+    if t < E:
+        scores_sh[t] = logits[tok, t] + expert_bias[t]
+    else:
+        scores_sh[t] = -32.0
+    sync_threads()
+
+    row_max = -32.0
+    for j in range(0, E, 1):
+        row_max = max(row_max, scores_sh[j])
+
+    my_score = scores_sh[t]
+    better = 0.0
+    if t < E:
+        for j in range(0, E, 1):
+            sj = scores_sh[j]
+            if sj > my_score:
+                better = better + 1.0
+            else:
+                if sj == my_score and j < t:
+                    better = better + 1.0
+
+    w_raw = 0.0
+    sel = 0.0
+    if t < E:
+        if better < f32(K):
+            w_raw = exp(min(my_score - row_max, 0.0))
+            sel = 1.0
+
+    topk_sum = block_sum(w_raw)
+    inv_denom = 1.0 / (topk_sum + eps)
+
+    if t < E:
+        routing_weights[tok, t] = w_raw * inv_denom
+        dispatch_mask[tok, t] = sel

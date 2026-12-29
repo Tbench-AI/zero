@@ -564,6 +564,58 @@ def _run_differential_for_kernel(
             notes.append(f"PASS adamw_step (N={N}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "moe_topk_router":
+            N, E, K, eps = 4, 8, 2, 1e-6
+            logits = [rng.uniform(-4.0, 4.0) for _ in range(N * E)]
+            expert_bias = [rng.uniform(-0.5, 0.5) for _ in range(E)]
+            routing_weights = [0.0] * (N * E)
+            dispatch_mask = [0.0] * (N * E)
+            if lib is not None:
+                fn = getattr(lib, "zero_moe_topk_router_cpu")
+                cl = (ctypes.c_float * (N * E))(*logits)
+                cb = (ctypes.c_float * E)(*expert_bias)
+                cw = (ctypes.c_float * (N * E))()
+                cm = (ctypes.c_float * (N * E))()
+                rc = fn(N, E, K, eps, cl, cb, cw, cm)
+                if rc != 0:
+                    return False, notes + [f"FAIL moe_topk_router rc={rc}"]
+                routing_weights = list(cw)
+                dispatch_mask = list(cm)
+            else:
+                simulate_kernel(
+                    k,
+                    {
+                        "N": N,
+                        "E": E,
+                        "K": K,
+                        "eps": eps,
+                        "logits": logits,
+                        "expert_bias": expert_bias,
+                        "routing_weights": routing_weights,
+                        "dispatch_mask": dispatch_mask,
+                    },
+                    subgroup_width=subgroup_width,
+                )
+            ref_w = [0.0] * (N * E)
+            ref_m = [0.0] * (N * E)
+            for tok in range(N):
+                scores = [logits[tok * E + j] + expert_bias[j] for j in range(E)]
+                row_max = max(scores)
+                ranked = sorted(range(E), key=lambda idx: (-scores[idx], idx))
+                top_set = set(ranked[:K])
+                raw = [math.exp(min(scores[j] - row_max, 0.0)) if j in top_set else 0.0 for j in range(E)]
+                denom = sum(raw) + eps
+                for j in range(E):
+                    ref_w[tok * E + j] = raw[j] / denom
+                    ref_m[tok * E + j] = 1.0 if j in top_set else 0.0
+            err_w = max(abs(a - b) for a, b in zip(routing_weights, ref_w, strict=True))
+            err_m = max(abs(a - b) for a, b in zip(dispatch_mask, ref_m, strict=True))
+            worst = max(err_w, err_m)
+            if worst > 1e-5:
+                return False, notes + [f"FAIL moe_topk_router max_abs_err={worst:.3e}"]
+            notes.append(f"PASS moe_topk_router (N={N}, E={E}, K={K}, max_abs_err={worst:.3e})")
+            return True, notes
+
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
         return True, notes
     finally:
