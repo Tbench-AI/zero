@@ -1,0 +1,25 @@
+# Verified Overflow-Free Hendrycks Tanh-Approx GELU Activation Kernel
+# Evaluates tanh(u) = sign(u) * (1 - exp(-2*|u|)) / (1 + exp(-2*|u|)) so exp() argument is
+# strictly <= 0 and denominator is Z3-proved >= 1.0 across all 6 hardware targets.
+
+T: const = 256
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def gelu_tanh(
+    N: dim,
+    x: In[f32, N],
+    y: Out[f32, N],
+):
+    requires(N > 0 and N <= 16777216)
+    requires(bounded(x, 16.0))
+    i = bid(0) * T + tid(0)
+    if i < N:
+        xv = x[i]
+        u = 0.7978845608 * (xv + 0.044715 * xv * xv * xv)
+        a = abs(u)
+        e = exp(min(-2.0 * a, 0.0))
+        t_mag = (1.0 - e) / (1.0 + e)
+        th = t_mag
+        if u < 0.0:
+            th = -t_mag
+        y[i] = 0.5 * xv * (1.0 + th)

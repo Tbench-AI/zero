@@ -701,6 +701,26 @@ def _run_differential_for_kernel(
             notes.append(f"PASS moe_topk_router (N={N}, E={E}, K={K}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "gelu_tanh":
+            N = 513
+            x = [rng.uniform(-4.0, 4.0) for _ in range(N)]
+            y = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_gelu_tanh_cpu")
+                cy = (ctypes.c_float * N)()
+                rc = fn(N, (ctypes.c_float * N)(*x), cy)
+                if rc != 0:
+                    return False, notes + [f"FAIL gelu_tanh rc={rc}"]
+                y = list(cy)
+            else:
+                simulate_kernel(k, {"N": N, "x": x, "y": y}, subgroup_width=subgroup_width)
+            ref = [0.5 * v * (1.0 + math.tanh(0.7978845608 * (v + 0.044715 * v * v * v))) for v in x]
+            err = max(abs(a - b) for a, b in zip(y, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL gelu_tanh max_abs_err={err:.3e}"]
+            notes.append(f"PASS gelu_tanh (N={N}, max_abs_err={err:.3e})")
+            return True, notes
+
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
         return True, notes
     finally:
