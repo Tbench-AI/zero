@@ -775,6 +775,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         total_layers=args.layers,
         layer_vram_gb=args.layer_vram_gb,
         diloco_inner_steps=args.diloco_steps,
+        transport=args.transport,
     )
     sys.stdout.write(format_fleet_plan_json(plan) + "\n")
     return 0
@@ -886,6 +887,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pln.add_argument("--layers", type=int, default=32)
     p_pln.add_argument("--layer-vram-gb", type=float, default=1.5)
     p_pln.add_argument("--diloco-steps", type=int, default=100)
+    p_pln.add_argument("--transport", choices=["auto", "tcp", "nccl", "rccl"], default="auto")
     p_pln.set_defaults(func=_cmd_plan)
 
     p_bnc = sub.add_parser("bench", help="Run reproducible local CPU C11 latency & arithmetic-intensity benchmarks.")
