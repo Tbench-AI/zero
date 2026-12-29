@@ -728,9 +728,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tst.add_argument("--seed", type=int, default=42)
     p_tst.set_defaults(func=_cmd_test)
 
-    p_bnd = sub.add_parser("bind", help="Generate PyTorch CUDA/ROCm, Rust FFI, and Go cgo bindings.")
+    p_bnd = sub.add_parser("bind", help="Generate PyTorch CUDA/ROCm, Rust FFI, Go cgo, JAX FFI, and CMake bindings.")
     p_bnd.add_argument("path", help="Path to .zero kernel file.")
-    p_bnd.add_argument("--lang", choices=["pytorch", "rust", "go", "all"], default="all")
+    p_bnd.add_argument("--lang", choices=["pytorch", "rust", "go", "jax", "cmake", "all"], default="all")
     p_bnd.add_argument("--out", default="bindings", help="Output directory.")
     p_bnd.set_defaults(func=_cmd_bind)
 

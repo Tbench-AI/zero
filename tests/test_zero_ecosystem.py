@@ -93,12 +93,64 @@ def test_zero_bind_generates_pytorch_rust_go(tmp_path: Path) -> None:
     for kf in ("add_rms.zero", "add_rms_bf16.zero", "softmax.zero"):
         mod = parse_zero_file(KERNELS_DIR / kf)
         written = generate_bindings(mod.kernels[0], "all", tmp_path / kf.replace(".zero", ""))
-        assert len(written) == 4
+        assert len(written) == 8
         cpp = next(p for p in written if p.name.endswith("_torch.cpp")).read_text(encoding="utf-8")
         assert f"zero_launch_{mod.kernels[0].name}" in cpp
         if "bf16" in kf:
             assert "torch::kBFloat16" in cpp
             assert "uint16_t" in cpp
+
+
+def test_zero_bind_generates_jax_ffi_and_cmake(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    for kf in ("add_rms.zero", "add_rms_bf16.zero", "softmax.zero"):
+        mod = parse_zero_file(KERNELS_DIR / kf)
+        k = mod.kernels[0]
+        jax_dir = tmp_path / f"{k.name}_jax"
+        cmake_dir = tmp_path / f"{k.name}_cmake"
+
+        assert cli_main(["bind", str(KERNELS_DIR / kf), "--lang", "jax", "--out", str(jax_dir)]) == 0
+        assert cli_main(["bind", str(KERNELS_DIR / kf), "--lang", "cmake", "--out", str(cmake_dir)]) == 0
+
+        cc_path = jax_dir / f"{k.name}_jax_ffi.cc"
+        py_path = jax_dir / f"{k.name}_jax.py"
+        cm_path = cmake_dir / "CMakeLists.txt"
+        cfg_path = cmake_dir / "TbenchZeroConfig.cmake"
+        assert cc_path.is_file() and py_path.is_file()
+        assert cm_path.is_file() and cfg_path.is_file()
+
+        cc_src = cc_path.read_text(encoding="utf-8")
+        assert f"zero_jax_ffi_{k.name}" in cc_src
+        assert f"zero_jax_ffi_handler_{k.name}" in cc_src
+        assert f"zero_{k.name}_cpu" in cc_src
+        if "bf16" in kf:
+            assert "dtype != 16" in cc_src
+            assert "uint16_t" in cc_src
+
+        py_src = py_path.read_text(encoding="utf-8")
+        compile(py_src, str(py_path), "exec")
+        assert "jax.ffi.register_ffi_target" in py_src
+        assert "jax.ffi.ffi_call" in py_src
+
+        cm_src = cm_path.read_text(encoding="utf-8")
+        cfg_src = cfg_path.read_text(encoding="utf-8")
+        assert f"TbenchZero::{k.name}" in cm_src
+        assert "TbenchZeroTargets" in cm_src
+        assert "TbenchZeroConfig.cmake" in cm_src
+        assert "TbenchZero_FOUND TRUE" in cfg_src
+
+        if cxx is not None:
+            obj_path = jax_dir / f"{k.name}_jax_ffi.o"
+            proc = subprocess.run(
+                [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-c", str(cc_path), "-o", str(obj_path)],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, f"{cxx} failed on {cc_path.name}:\n{proc.stderr}"
+            assert obj_path.is_file()
 
 
 def test_zero_grad_synthesizes_verified_backward_matching_finite_diff(tmp_path: Path) -> None:
