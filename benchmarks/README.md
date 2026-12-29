@@ -79,3 +79,15 @@ xcrun -sdk macosx metallib bench_metal/swiglu.air -o bench_metal/swiglu.metallib
 clang++ -std=c++17 -O3 -fobjc-arc benchmarks/metal_bench.mm -framework Metal -framework Foundation -o bench_metal/metal_bench
 ./bench_metal/metal_bench bench_metal/swiglu.metallib
 ```
+
+### 4. Vulkan 1.2 / Intel Xe / AMD RDNA / MoltenVK (`benchmarks/vulkan_bench.c`)
+```bash
+for k in swiglu softmax_vec4 add_rms; do
+  ./native/zeroc build "kernels/${k}.zero" --target vulkan:spirv --out bench_vk
+  glslangValidator -V --target-env vulkan1.2 "bench_vk/${k}.comp" -o "bench_vk/${k}.spv"
+  spirv-val "bench_vk/${k}.spv"
+done
+
+cc -std=c11 -O3 benchmarks/vulkan_bench.c -lvulkan -lm -o bench_vk/vulkan_bench
+./bench_vk/vulkan_bench bench_vk/swiglu.spv 4194304
+```
