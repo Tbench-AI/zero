@@ -392,6 +392,26 @@ def _run_differential_for_kernel(
             notes.append(f"PASS swiglu_bf16 (N={N}, max_abs_err={err:.3e})")
             return True, notes
 
+        if k.name == "silu":
+            N = 517
+            x = [rng.uniform(-4.0, 4.0) for _ in range(N)]
+            o = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_silu_cpu")
+                cx, co = (ctypes.c_float * N)(*x), (ctypes.c_float * N)()
+                rc = fn(N, cx, co)
+                if rc != 0:
+                    return False, notes + [f"FAIL silu rc={rc}"]
+                o = list(co)
+            else:
+                simulate_kernel(k, {"N": N, "x": x, "out": o}, subgroup_width=subgroup_width)
+            ref = [v / (1.0 + math.exp(-v)) for v in x]
+            err = max(abs(a - b) for a, b in zip(o, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL silu max_abs_err={err:.3e}"]
+            notes.append(f"PASS silu (N={N}, max_abs_err={err:.3e})")
+            return True, notes
+
         if k.name == "swiglu":
             N = 513
             g = [rng.uniform(-4.0, 4.0) for _ in range(N)]
