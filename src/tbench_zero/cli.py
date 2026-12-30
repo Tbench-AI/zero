@@ -247,6 +247,42 @@ def _run_differential_for_kernel(
         notes.append(f"backend=sim (phase-based Python binary32 simulator, subgroup={subgroup_width})")
 
     try:
+        if k.name == "kl_div":
+            N, D, eps = 2, 1024, 1e-6
+            p_raw = [rng.uniform(0.01, 1.0) for _ in range(N * D)]
+            q_raw = [rng.uniform(0.01, 1.0) for _ in range(N * D)]
+            for r in range(N):
+                sp = sum(p_raw[r * D : (r + 1) * D])
+                sq = sum(q_raw[r * D : (r + 1) * D])
+                for j in range(D):
+                    p_raw[r * D + j] /= sp
+                    q_raw[r * D + j] /= sq
+            out = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_kl_div_cpu")
+                cp = (ctypes.c_float * len(p_raw))(*p_raw)
+                cq = (ctypes.c_float * len(q_raw))(*q_raw)
+                co = (ctypes.c_float * N)()
+                rc = fn(N, D, eps, cp, cq, co)
+                if rc != 0:
+                    return False, notes + [f"FAIL kl_div rc={rc}"]
+                out = list(co)
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "eps": eps, "p": p_raw, "q": q_raw, "out": out}, subgroup_width=subgroup_width)
+            ref = []
+            for r in range(N):
+                s = 0.0
+                for j in range(D):
+                    pv = max(p_raw[r * D + j], 0.0) + eps
+                    qv = max(q_raw[r * D + j], 0.0) + eps
+                    s += pv * (math.log(pv) - math.log(qv))
+                ref.append(s)
+            err = max(abs(a - b) for a, b in zip(out, ref, strict=True))
+            if err > 1e-4 or any(not math.isfinite(a) for a in out):
+                return False, notes + [f"FAIL kl_div max_abs_err={err:.3e}"]
+            notes.append(f"PASS kl_div (N={N}, D={D}, max_abs_err={err:.3e})")
+            return True, notes
+
         if k.name == "add_rms":
             shapes = [(1, 1024), (2, 1024), (3, 2048)]
             worst = 0.0
