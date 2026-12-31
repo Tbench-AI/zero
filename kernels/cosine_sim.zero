@@ -1,0 +1,35 @@
+T: const = 256
+
+@kernel(grid=(N,), block=(T,))
+def cosine_sim(
+    N: dim,
+    D: dim,
+    eps: f32,
+    a: In[f32, N, D],
+    b: In[f32, N, D],
+    out: Out[f32, N],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % T == 0)
+    requires(isfinite(eps) and eps > 0.0 and eps <= 1.0)
+    requires(bounded(a, 64.0) and bounded(b, 64.0))
+    r = bid(0)
+    t = tid(0)
+    local_dot = 0.0
+    local_na = 0.0
+    local_nb = 0.0
+    for blk in range(0, D, T):
+        av = a[r, blk + t]
+        bv = b[r, blk + t]
+        da = abs(av)
+        db = abs(bv)
+        local_dot = local_dot + av * bv
+        local_na = local_na + da * da
+        local_nb = local_nb + db * db
+    s_dot = block_sum(local_dot)
+    s_na = block_sum(local_na)
+    s_nb = block_sum(local_nb)
+    inv_a = 1.0 / sqrt(s_na + eps)
+    inv_b = 1.0 / sqrt(s_nb + eps)
+    if t == 0:
+        out[r] = s_dot * inv_a * inv_b
