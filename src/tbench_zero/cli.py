@@ -312,6 +312,37 @@ def _run_differential_for_kernel(
             notes.append(f"PASS add_rms ({len(shapes)} shapes, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "rms_norm_bf16":
+            N, D, eps = 2, 1024, 1e-5
+            x_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * D)]
+            w_u16 = [f32_to_bf16_u16(rng.uniform(-1.5, 1.5)) for _ in range(D)]
+            y_u16 = [0] * (N * D)
+            if lib is not None:
+                fn = getattr(lib, "zero_rms_norm_bf16_cpu")
+                cx = (ctypes.c_uint16 * len(x_u16))(*x_u16)
+                cw = (ctypes.c_uint16 * len(w_u16))(*w_u16)
+                cy = (ctypes.c_uint16 * len(y_u16))()
+                rc = fn(N, D, eps, cx, cw, cy)
+                if rc != 0:
+                    return False, notes + [f"FAIL rms_norm_bf16 rc={rc}"]
+                y_f = [bf16_u16_to_f32(v) for v in cy]
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "eps": eps, "x": x_u16, "w": w_u16, "y": y_u16}, subgroup_width=subgroup_width)
+                y_f = [bf16_u16_to_f32(v) for v in y_u16]
+            ref = _ref_add_rms(
+                [bf16_u16_to_f32(v) for v in x_u16],
+                [0.0] * (N * D),
+                [bf16_u16_to_f32(v) for v in w_u16],
+                N,
+                D,
+                eps,
+            )
+            err = max(abs(a - b) for a, b in zip(y_f, ref, strict=True))
+            if err > 2.5e-2:
+                return False, notes + [f"FAIL rms_norm_bf16 max_abs_err={err:.3e}"]
+            notes.append(f"PASS rms_norm_bf16 (bf16 storage + f32 accum, max_abs_err={err:.3e})")
+            return True, notes
+
         if k.name == "add_rms_bf16":
             N, D, eps = 2, 1024, 1e-5
             x_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * D)]
