@@ -1,0 +1,17 @@
+T: const = 256
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def mish(
+    N: dim,
+    x: In[f32, N],
+    out: Out[f32, N],
+):
+    requires(N > 0)
+    requires(bounded(x, 8.0))
+    i = bid(0) * T + tid(0)
+    if i < N:
+        v = x[i]
+        sp = max(v, 0.0) + log(1.0 + exp(-abs(v)))
+        sig = 1.0 / (1.0 + exp(-2.0 * sp))
+        th = 2.0 * sig - 1.0
+        out[i] = v * th
