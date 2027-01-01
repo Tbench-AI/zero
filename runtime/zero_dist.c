@@ -31,6 +31,7 @@ static void z_cond_wait(z_cond_t *c, z_mutex_t *m) { SleepConditionVariableCS(c,
 static void z_cond_broadcast(z_cond_t *c) { WakeAllConditionVariable(c); }
 static void z_cond_destroy(z_cond_t *c) { (void)c; }
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/select.h>
 #include <sys/time.h>
@@ -416,6 +417,53 @@ int32_t zero_dist_broadcast(
 
 int32_t zero_dist_barrier(const char *host, int64_t port) {
     return zero_dist_exchange(host, port, ZERO_COLL_BARRIER, 0u, 1.0f, NULL);
+}
+
+static bool zero_probe_shared_lib(const char *soname, const char *symbol) {
+#if defined(_WIN32)
+    HMODULE h = LoadLibraryA(soname);
+    if (!h) return false;
+    FARPROC sym = GetProcAddress(h, symbol);
+    FreeLibrary(h);
+    return sym != NULL;
+#else
+    void *h = dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    void *sym = dlsym(h, symbol);
+    dlclose(h);
+    return sym != NULL;
+#endif
+}
+
+zero_dist_transport_t zero_dist_probe_transport(zero_dist_transport_t requested) {
+    if (requested == ZERO_TRANSPORT_TCP) {
+        return ZERO_TRANSPORT_TCP;
+    }
+    if (requested == ZERO_TRANSPORT_NCCL || requested == ZERO_TRANSPORT_AUTO) {
+        if (zero_probe_shared_lib("libnccl.so.2", "ncclAllReduce") ||
+            zero_probe_shared_lib("libnccl.so", "ncclAllReduce")) {
+            return ZERO_TRANSPORT_NCCL;
+        }
+        if (requested == ZERO_TRANSPORT_NCCL) {
+            return ZERO_TRANSPORT_TCP;
+        }
+    }
+    if (requested == ZERO_TRANSPORT_RCCL || requested == ZERO_TRANSPORT_AUTO) {
+        if (zero_probe_shared_lib("librccl.so.1", "ncclAllReduce") ||
+            zero_probe_shared_lib("librccl.so", "ncclAllReduce")) {
+            return ZERO_TRANSPORT_RCCL;
+        }
+    }
+    return ZERO_TRANSPORT_TCP;
+}
+
+const char *zero_dist_transport_name(zero_dist_transport_t transport) {
+    switch (transport) {
+        case ZERO_TRANSPORT_NCCL: return "nccl";
+        case ZERO_TRANSPORT_RCCL: return "rccl";
+        case ZERO_TRANSPORT_TCP:  return "tcp";
+        default:                  return "auto";
+    }
 }
 
 int32_t zero_dist_diloco_outer_step(

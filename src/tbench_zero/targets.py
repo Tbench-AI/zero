@@ -33,6 +33,26 @@ class TargetSpec:
 
 
 TARGETS: dict[str, TargetSpec] = {
+    "cuda:sm86": TargetSpec(
+        id="cuda:sm86",
+        backend="cuda",
+        architecture="sm_86",
+        subgroup_width=32,
+        static_shared_limit=49152,
+        max_threads_per_block=1024,
+        file_suffix=".sm86.cu",
+        description="NVIDIA Ampere Consumer/Workstation (RTX 3090/3080/A6000, sm_86, 32-lane warp, 48 KiB static shared memory)",
+    ),
+    "cuda:sm89": TargetSpec(
+        id="cuda:sm89",
+        backend="cuda",
+        architecture="sm_89",
+        subgroup_width=32,
+        static_shared_limit=49152,
+        max_threads_per_block=1024,
+        file_suffix=".sm89.cu",
+        description="NVIDIA Ada Lovelace (RTX 4090/L4/L40S, sm_89, FP8 Tensor Cores, 32-lane warp, 48 KiB static shared memory)",
+    ),
     "cuda:sm90": TargetSpec(
         id="cuda:sm90",
         backend="cuda",
@@ -119,6 +139,14 @@ def resolve_targets(spec: str | list[str], *, cpu_subgroup: int | None = None) -
                         expanded.append(t)
             elif name == "cuda":
                 for t in ("cuda:sm90", "cuda:sm100"):
+                    if t not in expanded:
+                        expanded.append(t)
+            elif name in ("cuda:consumer", "consumer"):
+                for t in ("cuda:sm86", "cuda:sm89"):
+                    if t not in expanded:
+                        expanded.append(t)
+            elif name == "all-extended":
+                for t in (*DEFAULT_ALL_TARGETS, "cuda:sm86", "cuda:sm89"):
                     if t not in expanded:
                         expanded.append(t)
             elif name in ("hip", "rocm"):
