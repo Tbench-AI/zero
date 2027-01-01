@@ -18,7 +18,9 @@ from typing import Any
 
 from . import __version__
 from .autodiff import synthesize_backward_kernel
+from .autotune import autotune_tiles
 from .bench import benchmark_kernel_file
+from .quant import verify_quant_contract
 from .bindings import generate_bindings
 from .codegen import (
     emit_abi_manifest,
@@ -42,6 +44,7 @@ from .interpreter import (
 )
 from .ir import KernelIR, pretty_print_kernel
 from .lsp import run_lsp_server
+from .perf_gate import evaluate_perf_gate, parse_compiler_resource_log
 from .pkg import init_package, install_bundle, list_installed_packages, pack_bundle, verify_bundle
 from .targets import resolve_targets
 from .verify import verify_module
@@ -244,6 +247,42 @@ def _run_differential_for_kernel(
         notes.append(f"backend=sim (phase-based Python binary32 simulator, subgroup={subgroup_width})")
 
     try:
+        if k.name == "kl_div":
+            N, D, eps = 2, 1024, 1e-6
+            p_raw = [rng.uniform(0.01, 1.0) for _ in range(N * D)]
+            q_raw = [rng.uniform(0.01, 1.0) for _ in range(N * D)]
+            for r in range(N):
+                sp = sum(p_raw[r * D : (r + 1) * D])
+                sq = sum(q_raw[r * D : (r + 1) * D])
+                for j in range(D):
+                    p_raw[r * D + j] /= sp
+                    q_raw[r * D + j] /= sq
+            out = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_kl_div_cpu")
+                cp = (ctypes.c_float * len(p_raw))(*p_raw)
+                cq = (ctypes.c_float * len(q_raw))(*q_raw)
+                co = (ctypes.c_float * N)()
+                rc = fn(N, D, eps, cp, cq, co)
+                if rc != 0:
+                    return False, notes + [f"FAIL kl_div rc={rc}"]
+                out = list(co)
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "eps": eps, "p": p_raw, "q": q_raw, "out": out}, subgroup_width=subgroup_width)
+            ref = []
+            for r in range(N):
+                s = 0.0
+                for j in range(D):
+                    pv = max(p_raw[r * D + j], 0.0) + eps
+                    qv = max(q_raw[r * D + j], 0.0) + eps
+                    s += pv * (math.log(pv) - math.log(qv))
+                ref.append(s)
+            err = max(abs(a - b) for a, b in zip(out, ref, strict=True))
+            if err > 1e-4 or any(not math.isfinite(a) for a in out):
+                return False, notes + [f"FAIL kl_div max_abs_err={err:.3e}"]
+            notes.append(f"PASS kl_div (N={N}, D={D}, max_abs_err={err:.3e})")
+            return True, notes
+
         if k.name == "add_rms":
             shapes = [(1, 1024), (2, 1024), (3, 2048)]
             worst = 0.0
@@ -271,6 +310,37 @@ def _run_differential_for_kernel(
                 if err > 1e-5 or any(not math.isfinite(a) for a in y):
                     return False, notes + [f"FAIL add_rms ({N},{D}) max_abs_err={err:.3e}"]
             notes.append(f"PASS add_rms ({len(shapes)} shapes, max_abs_err={worst:.3e})")
+            return True, notes
+
+        if k.name == "rms_norm_bf16":
+            N, D, eps = 2, 1024, 1e-5
+            x_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * D)]
+            w_u16 = [f32_to_bf16_u16(rng.uniform(-1.5, 1.5)) for _ in range(D)]
+            y_u16 = [0] * (N * D)
+            if lib is not None:
+                fn = getattr(lib, "zero_rms_norm_bf16_cpu")
+                cx = (ctypes.c_uint16 * len(x_u16))(*x_u16)
+                cw = (ctypes.c_uint16 * len(w_u16))(*w_u16)
+                cy = (ctypes.c_uint16 * len(y_u16))()
+                rc = fn(N, D, eps, cx, cw, cy)
+                if rc != 0:
+                    return False, notes + [f"FAIL rms_norm_bf16 rc={rc}"]
+                y_f = [bf16_u16_to_f32(v) for v in cy]
+            else:
+                simulate_kernel(k, {"N": N, "D": D, "eps": eps, "x": x_u16, "w": w_u16, "y": y_u16}, subgroup_width=subgroup_width)
+                y_f = [bf16_u16_to_f32(v) for v in y_u16]
+            ref = _ref_add_rms(
+                [bf16_u16_to_f32(v) for v in x_u16],
+                [0.0] * (N * D),
+                [bf16_u16_to_f32(v) for v in w_u16],
+                N,
+                D,
+                eps,
+            )
+            err = max(abs(a - b) for a, b in zip(y_f, ref, strict=True))
+            if err > 2.5e-2:
+                return False, notes + [f"FAIL rms_norm_bf16 max_abs_err={err:.3e}"]
+            notes.append(f"PASS rms_norm_bf16 (bf16 storage + f32 accum, max_abs_err={err:.3e})")
             return True, notes
 
         if k.name == "add_rms_bf16":
@@ -387,6 +457,26 @@ def _run_differential_for_kernel(
             if err > 3.5e-2:
                 return False, notes + [f"FAIL swiglu_bf16 max_abs_err={err:.3e}"]
             notes.append(f"PASS swiglu_bf16 (N={N}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name == "gelu_tanh":
+            N = 519
+            x = [rng.uniform(-4.0, 4.0) for _ in range(N)]
+            o = [0.0] * N
+            if lib is not None:
+                fn = getattr(lib, "zero_gelu_tanh_cpu")
+                cx, co = (ctypes.c_float * N)(*x), (ctypes.c_float * N)()
+                rc = fn(N, cx, co)
+                if rc != 0:
+                    return False, notes + [f"FAIL gelu_tanh rc={rc}"]
+                o = list(co)
+            else:
+                simulate_kernel(k, {"N": N, "x": x, "out": o}, subgroup_width=subgroup_width)
+            ref = [0.5 * v * (1.0 + math.tanh(0.79788456 * (v + 0.044715 * v * v * v))) for v in x]
+            err = max(abs(a - b) for a, b in zip(o, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL gelu_tanh max_abs_err={err:.3e}"]
+            notes.append(f"PASS gelu_tanh (N={N}, max_abs_err={err:.3e})")
             return True, notes
 
         if k.name == "swiglu":
@@ -740,6 +830,169 @@ def _run_differential_for_kernel(
             notes.append(f"PASS rope_bf16 (N={N}, HALF_D={H}, max_abs_err={err:.3e})")
             return True, notes
 
+        if k.name == "qk_norm":
+            N_ROWS, HEAD_DIM, eps = 4, 128, 1e-5
+            q_in = [rng.uniform(-2.0, 2.0) for _ in range(N_ROWS * HEAD_DIM)]
+            k_in = [rng.uniform(-2.0, 2.0) for _ in range(N_ROWS * HEAD_DIM)]
+            w_q = [rng.uniform(-1.5, 1.5) for _ in range(HEAD_DIM)]
+            w_k = [rng.uniform(-1.5, 1.5) for _ in range(HEAD_DIM)]
+            q_out = [0.0] * (N_ROWS * HEAD_DIM)
+            k_out = [0.0] * (N_ROWS * HEAD_DIM)
+            if lib is not None:
+                fn = getattr(lib, "zero_qk_norm_cpu")
+                cqo = (ctypes.c_float * len(q_out))()
+                cko = (ctypes.c_float * len(k_out))()
+                rc = fn(
+                    N_ROWS, HEAD_DIM, eps,
+                    (ctypes.c_float * len(q_in))(*q_in),
+                    (ctypes.c_float * len(k_in))(*k_in),
+                    (ctypes.c_float * len(w_q))(*w_q),
+                    (ctypes.c_float * len(w_k))(*w_k),
+                    cqo, cko,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL qk_norm rc={rc}"]
+                q_out, k_out = list(cqo), list(cko)
+            else:
+                simulate_kernel(
+                    k,
+                    {
+                        "N_ROWS": N_ROWS, "HEAD_DIM": HEAD_DIM, "eps": eps,
+                        "q_in": q_in, "k_in": k_in, "w_q": w_q, "w_k": w_k,
+                        "q_out": q_out, "k_out": k_out,
+                    },
+                    subgroup_width=subgroup_width,
+                )
+            ref_q = [0.0] * (N_ROWS * HEAD_DIM)
+            ref_k = [0.0] * (N_ROWS * HEAD_DIM)
+            for r in range(N_ROWS):
+                base = r * HEAD_DIM
+                q_inv = 1.0 / math.sqrt(sum(v * v for v in q_in[base : base + HEAD_DIM]) / HEAD_DIM + eps)
+                k_inv = 1.0 / math.sqrt(sum(v * v for v in k_in[base : base + HEAD_DIM]) / HEAD_DIM + eps)
+                for j in range(HEAD_DIM):
+                    ref_q[base + j] = (q_in[base + j] * q_inv) * w_q[j]
+                    ref_k[base + j] = (k_in[base + j] * k_inv) * w_k[j]
+            worst = max(
+                max(abs(a - b) for a, b in zip(q_out, ref_q, strict=True)),
+                max(abs(a - b) for a, b in zip(k_out, ref_k, strict=True)),
+            )
+            if worst > 1e-5:
+                return False, notes + [f"FAIL qk_norm max_abs_err={worst:.3e}"]
+            notes.append(f"PASS qk_norm (N_ROWS={N_ROWS}, HEAD_DIM={HEAD_DIM}, max_abs_err={worst:.3e})")
+            return True, notes
+
+        if k.name == "flash_attn_gqa":
+            B, H_Q, H_KV, S, D = 2, 4, 2, 4, 64
+            scale = 1.0 / math.sqrt(D)
+            nq = B * H_Q * S * D
+            nkv = B * H_KV * S * D
+            Q = [rng.uniform(-1.0, 1.0) for _ in range(nq)]
+            K = [rng.uniform(-1.0, 1.0) for _ in range(nkv)]
+            V = [rng.uniform(-1.0, 1.0) for _ in range(nkv)]
+            O = [0.0] * nq
+            if lib is not None:
+                fn = getattr(lib, "zero_flash_attn_gqa_cpu")
+                co = (ctypes.c_float * nq)()
+                rc = fn(
+                    B, H_Q, H_KV, S, scale,
+                    (ctypes.c_float * nq)(*Q),
+                    (ctypes.c_float * nkv)(*K),
+                    (ctypes.c_float * nkv)(*V),
+                    co,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL flash_attn_gqa rc={rc}"]
+                O = list(co)
+            else:
+                simulate_kernel(
+                    k,
+                    {"B": B, "H_Q": H_Q, "H_KV": H_KV, "S": S, "scale": scale, "Q": Q, "K": K, "V": V, "O": O},
+                    subgroup_width=subgroup_width,
+                )
+            ref = [0.0] * nq
+            g = H_Q // H_KV
+            for b in range(B):
+                for qh in range(H_Q):
+                    kvh = qh // g
+                    q_base = (b * H_Q + qh) * S * D
+                    kv_base = (b * H_KV + kvh) * S * D
+                    for qi in range(S):
+                        scores = [
+                            sum(Q[q_base + qi * D + d] * K[kv_base + kj * D + d] for d in range(D)) * scale
+                            for kj in range(qi + 1)
+                        ]
+                        m = max(scores)
+                        ws = [math.exp(sc - m) for sc in scores]
+                        denom = sum(ws)
+                        for d in range(D):
+                            ref[q_base + qi * D + d] = sum(ws[kj] * V[kv_base + kj * D + d] for kj in range(qi + 1)) / denom
+            err = max(abs(a - b) for a, b in zip(O, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL flash_attn_gqa max_abs_err={err:.3e}"]
+            notes.append(f"PASS flash_attn_gqa (B={B}, H_Q={H_Q}, H_KV={H_KV}, S={S}, max_abs_err={err:.3e})")
+            return True, notes
+
+        if k.name in ("paged_kv_append", "paged_kv_append_bf16"):
+            is_bf16 = k.name == "paged_kv_append_bf16"
+            NUM_TOKENS, NUM_BLOCKS, PHYS_BLOCK_BASE, SLOT_OFFSET = 20, 4, 1, 5
+            HEAD_DIM, BLOCK_SIZE = 64, 16
+            BLOCK_STRIDE = BLOCK_SIZE * HEAD_DIM
+            K_raw = [rng.uniform(-4.0, 4.0) for _ in range(NUM_TOKENS * HEAD_DIM)]
+            V_raw = [rng.uniform(-4.0, 4.0) for _ in range(NUM_TOKENS * HEAD_DIM)]
+            K_in = [f32_to_bf16_u16(v) for v in K_raw] if is_bf16 else K_raw
+            V_in = [f32_to_bf16_u16(v) for v in V_raw] if is_bf16 else V_raw
+            K_cache = [0 if is_bf16 else 0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            V_cache = [0 if is_bf16 else 0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            if lib is not None:
+                fn = getattr(lib, f"zero_{k.name}_cpu")
+                ct = ctypes.c_uint16 if is_bf16 else ctypes.c_float
+                ck_in = (ct * len(K_in))(*K_in)
+                cv_in = (ct * len(V_in))(*V_in)
+                ck_out = (ct * len(K_cache))(*K_cache)
+                cv_out = (ct * len(V_cache))(*V_cache)
+                rc = fn(NUM_TOKENS, NUM_BLOCKS, PHYS_BLOCK_BASE, SLOT_OFFSET, ck_in, cv_in, ck_out, cv_out)
+                if rc != 0:
+                    return False, notes + [f"FAIL {k.name} rc={rc}"]
+                K_cache = list(ck_out)
+                V_cache = list(cv_out)
+            else:
+                simulate_kernel(
+                    k,
+                    {
+                        "NUM_TOKENS": NUM_TOKENS,
+                        "NUM_BLOCKS": NUM_BLOCKS,
+                        "PHYS_BLOCK_BASE": PHYS_BLOCK_BASE,
+                        "SLOT_OFFSET": SLOT_OFFSET,
+                        "K_new": K_in,
+                        "V_new": V_in,
+                        "K_cache": K_cache,
+                        "V_cache": V_cache,
+                    },
+                    subgroup_width=subgroup_width,
+                )
+            ref_k = [0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            ref_v = [0.0] * (NUM_BLOCKS * BLOCK_STRIDE)
+            for tok in range(NUM_TOKENS):
+                lin = SLOT_OFFSET + tok
+                pb = PHYS_BLOCK_BASE + (lin // BLOCK_SIZE)
+                sib = lin % BLOCK_SIZE
+                for d in range(HEAD_DIM):
+                    src = tok * HEAD_DIM + d
+                    dst = pb * BLOCK_STRIDE + sib * HEAD_DIM + d
+                    ref_k[dst] = bf16_u16_to_f32(K_in[src]) if is_bf16 else K_in[src]
+                    ref_v[dst] = bf16_u16_to_f32(V_in[src]) if is_bf16 else V_in[src]
+            got_k = [bf16_u16_to_f32(v) for v in K_cache] if is_bf16 else K_cache
+            got_v = [bf16_u16_to_f32(v) for v in V_cache] if is_bf16 else V_cache
+            worst = max(
+                max(abs(a - b) for a, b in zip(got_k, ref_k, strict=True)),
+                max(abs(a - b) for a, b in zip(got_v, ref_v, strict=True)),
+            )
+            tol = 2.5e-2 if is_bf16 else 1e-6
+            if worst > tol:
+                return False, notes + [f"FAIL {k.name} max_abs_err={worst:.3e}"]
+            notes.append(f"PASS {k.name} (tokens={NUM_TOKENS}, blocks={NUM_BLOCKS}, max_abs_err={worst:.3e})")
+            return True, notes
+
         notes.append(f"SKIP differential reference (no built-in oracle for `{k.name}`)")
         return True, notes
     finally:
@@ -814,6 +1067,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         total_layers=args.layers,
         layer_vram_gb=args.layer_vram_gb,
         diloco_inner_steps=args.diloco_steps,
+        transport=args.transport,
     )
     sys.stdout.write(format_fleet_plan_json(plan) + "\n")
     return 0
@@ -829,6 +1083,34 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     res = evaluate_candidate_file(Path(args.path), target_spec=args.target, timeout_ms=args.timeout_ms)
     sys.stdout.write(format_eval_json(res) + "\n")
     return 0 if res["reward"] >= 1.0 else 1
+
+
+def _cmd_perf_gate(args: argparse.Namespace) -> int:
+    log_text = Path(args.log).read_text(encoding="utf-8", errors="replace")
+    stats = parse_compiler_resource_log(log_text, backend=args.backend)
+    report = evaluate_perf_gate(
+        stats,
+        max_spill_bytes=args.max_spill_bytes,
+        max_registers=args.max_regs,
+        max_smem_bytes=args.max_smem,
+    )
+    if args.summary_out:
+        summary_path = Path(args.summary_out)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        with summary_path.open("a", encoding="utf-8") as fh:
+            fh.write(report["markdown_summary"] + "\n")
+    if args.format == "json":
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    elif args.format == "markdown":
+        sys.stdout.write(report["markdown_summary"])
+    else:
+        status = "PASS" if report["passed"] else "FAIL"
+        sys.stdout.write(
+            f"ZERO  perf-gate -> {status} ({report['kernels_parsed']} kernel(s), {report['violations_count']} violation(s))\n"
+        )
+        for v in report["violations"]:
+            sys.stdout.write(f"  FAIL {v['kernel']} [{v['arch']}]: {v['reason']}\n")
+    return 0 if report["passed"] else 1
 
 
 def _cmd_lsp(args: argparse.Namespace) -> int:
@@ -862,6 +1144,53 @@ def _cmd_pkg(args: argparse.Namespace) -> int:
         sys.stdout.write(json.dumps(res, indent=2) + "\n")
         return 0
     return 2
+
+
+def _cmd_quant_check(args: argparse.Namespace) -> int:
+    res = verify_quant_contract(
+        args.dtype,
+        input_bound=args.input_bound,
+        scale=args.scale,
+        block_k=args.block_k,
+        target=args.target,
+        f32_accum_limit=args.accum_limit,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    else:
+        status = "PASS" if res["passed"] else "FAIL"
+        sys.stdout.write(
+            f"ZERO  quant-check {res['dtype']} [{res['target']}] -> {status} "
+            f"(solver={res['solver']}, scaled_peak={res['scaled_peak']}/{res['max_abs']}, "
+            f"smem={res['staging_bytes']}/{res['shared_limit_bytes']} B)\n"
+        )
+        for err in res["errors"]:
+            sys.stdout.write(f"      {err}\n")
+    return 0 if res["passed"] else 1
+
+
+def _cmd_autotune(args: argparse.Namespace) -> int:
+    res = autotune_tiles(
+        args.target,
+        m=args.m,
+        n=args.n,
+        k=args.k,
+        dtype=args.dtype,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    else:
+        best = res["best"]
+        if not best:
+            sys.stdout.write(f"ZERO  autotune [{res['target']}] {res['dtype']}: NO LEGAL TILE\n")
+            return 1
+        sys.stdout.write(
+            f"ZERO  autotune [{res['target']}] {res['dtype']} ({args.m}x{args.n}x{args.k}) -> "
+            f"block={best['block_threads']} tile={best['tile_m']}x{best['tile_n']}x{best['tile_k']} "
+            f"stages={best['stages']} smem={best['smem_bytes']}B AI={best['arith_intensity_flops_per_byte']} "
+            f"({res['ranking_method']})\n"
+        )
+    return 0 if res["best"] is not None else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -925,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pln.add_argument("--layers", type=int, default=32)
     p_pln.add_argument("--layer-vram-gb", type=float, default=1.5)
     p_pln.add_argument("--diloco-steps", type=int, default=100)
+    p_pln.add_argument("--transport", choices=["auto", "tcp", "nccl", "rccl"], default="auto")
     p_pln.set_defaults(func=_cmd_plan)
 
     p_bnc = sub.add_parser("bench", help="Run reproducible local CPU C11 latency & arithmetic-intensity benchmarks.")
@@ -943,6 +1273,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_lsp = sub.add_parser("lsp", help="Start the stdio JSON-RPC 2.0 Language Server for live Z3 IDE diagnostics.")
     p_lsp.add_argument("--target", default="cuda:sm90,hip:gfx942")
     p_lsp.set_defaults(func=_cmd_lsp)
+
+    p_pg = sub.add_parser("perf-gate", help="Parse ptxas -v / AMDGPU resource logs and fail on local-memory register spills.")
+    p_pg.add_argument("log", help="Path to nvcc -Xptxas -v or hipcc/AMDGPU resource log.")
+    p_pg.add_argument("--backend", choices=["auto", "ptxas", "amdgpu"], default="auto")
+    p_pg.add_argument("--max-spill-bytes", type=int, default=0)
+    p_pg.add_argument("--max-regs", type=int, default=None)
+    p_pg.add_argument("--max-smem", type=int, default=None)
+    p_pg.add_argument("--summary-out", default="", help="Optional path (e.g. $GITHUB_STEP_SUMMARY) to append Markdown summary.")
+    p_pg.add_argument("--format", choices=["text", "json", "markdown"], default="text")
+    p_pg.set_defaults(func=_cmd_perf_gate)
 
     p_pkg = sub.add_parser("pkg", help="Manage proof-carrying Zero kernel packages (init, pack, verify, install, list).")
     pkg_sub = p_pkg.add_subparsers(dest="pkg_cmd", required=True)
@@ -964,6 +1304,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_pls = pkg_sub.add_parser("list", help="List installed proof-verified Zero packages from zero.lock.json.")
     p_pls.add_argument("--lockfile", help="Optional lockfile path (default: zero.lock.json).")
     p_pkg.set_defaults(func=_cmd_pkg)
+
+    p_qc = sub.add_parser("quant-check", help="Verify FP8 (e4m3/e5m2), INT4, or Q4_K quantization bounds, alignment, and SMEM budget.")
+    p_qc.add_argument("--dtype", choices=["fp8_e4m3", "fp8_e5m2", "int4", "q4_k"], required=True)
+    p_qc.add_argument("--input-bound", type=float, required=True)
+    p_qc.add_argument("--scale", type=float, required=True)
+    p_qc.add_argument("--block-k", type=int, default=256)
+    p_qc.add_argument("--target", default="cuda:sm89")
+    p_qc.add_argument("--accum-limit", type=float, default=1e6)
+    p_qc.add_argument("--json", action="store_true")
+    p_qc.set_defaults(func=_cmd_quant_check)
+
+    p_at = sub.add_parser("autotune", help="Filter and analytically rank legal tile configurations for consumer and datacenter GPUs.")
+    p_at.add_argument("--target", default="cuda:sm89")
+    p_at.add_argument("--m", type=int, default=2048)
+    p_at.add_argument("--n", type=int, default=2048)
+    p_at.add_argument("--k", type=int, default=2048)
+    p_at.add_argument("--dtype", choices=["f32", "bf16", "fp16", "fp8_e4m3", "fp8_e5m2", "int4", "q4_k"], default="bf16")
+    p_at.add_argument("--json", action="store_true")
+    p_at.set_defaults(func=_cmd_autotune)
 
     return parser
 

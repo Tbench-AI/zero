@@ -1,0 +1,40 @@
+# Verified Qwen3 / Gemma-3 Fused QK-Norm (Per-Head Query + Key RMSNorm)
+# Normalizes Q and K head vectors independently in a single launch with Z3-proved
+# bounds (Z1001), overflow safety (Z1002), and non-zero sqrt(mean_sq + eps) (Z1301/Z1302).
+
+T: const = 64
+
+@kernel(grid=(N_ROWS,), block=(T,))
+def qk_norm(
+    N_ROWS: dim,
+    HEAD_DIM: dim,
+    eps: f32,
+    q_in: In[f32, N_ROWS, HEAD_DIM],
+    k_in: In[f32, N_ROWS, HEAD_DIM],
+    w_q: In[f32, HEAD_DIM],
+    w_k: In[f32, HEAD_DIM],
+    q_out: Out[f32, N_ROWS, HEAD_DIM],
+    k_out: Out[f32, N_ROWS, HEAD_DIM],
+):
+    requires(N_ROWS > 0 and N_ROWS <= 65536)
+    requires(HEAD_DIM > 0 and HEAD_DIM <= 1024 and HEAD_DIM % T == 0)
+    requires(isfinite(eps) and eps > 0.0 and eps <= 1.0)
+    requires(bounded(q_in, 64.0) and bounded(k_in, 64.0))
+    requires(bounded(w_q, 64.0) and bounded(w_k, 64.0))
+    r = bid(0)
+    t = tid(0)
+    q_ss = 0.0
+    k_ss = 0.0
+    for b in range(0, HEAD_DIM, T):
+        qv = abs(q_in[r, b + t])
+        kv = abs(k_in[r, b + t])
+        q_ss = q_ss + qv * qv
+        k_ss = k_ss + kv * kv
+    q_sum = block_sum(q_ss)
+    k_sum = block_sum(k_ss)
+    q_inv = 1.0 / sqrt(q_sum / f32(HEAD_DIM) + eps)
+    k_inv = 1.0 / sqrt(k_sum / f32(HEAD_DIM) + eps)
+    if r < N_ROWS:
+        for b in range(0, HEAD_DIM, T):
+            q_out[r, b + t] = (q_in[r, b + t] * q_inv) * w_q[b + t]
+            k_out[r, b + t] = (k_in[r, b + t] * k_inv) * w_k[b + t]

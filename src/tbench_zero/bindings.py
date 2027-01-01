@@ -65,6 +65,7 @@ def emit_pytorch_cpp(kernel: KernelIR) -> str:
         "#include <ATen/cuda/CUDAContext.h>",
         "",
         f'extern "C" int zero_launch_{kernel.name}({c_sig}, cudaStream_t stream);',
+        f'extern "C" int {kernel.name}_launch_stream({c_sig}, cudaStream_t stream);',
         "",
         f"{ret_type} zero_{kernel.name}_forward({', '.join(py_params)}) {{",
     ]
@@ -92,7 +93,7 @@ def emit_pytorch_cpp(kernel: KernelIR) -> str:
         opts = f"{ref_in}.options().dtype({_torch_dtype_const(ot.dtype)})" if ref_in else f"torch::TensorOptions().dtype({_torch_dtype_const(ot.dtype)}).device(torch::kCUDA)"
         lines.append(f"    auto {ot.name} = torch::empty({{{shape_elems}}}, {opts});")
 
-    lines.append("    cudaStream_t stream = at::cuda::getCurrentCUDAStream();")
+    lines.append("    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();")
     call_args: list[str] = []
     for p in kernel.params:
         if isinstance(p, ScalarParam):
@@ -107,8 +108,8 @@ def emit_pytorch_cpp(kernel: KernelIR) -> str:
             else:
                 qual = "const uint16_t*" if p.access == "In" else "uint16_t*"
                 call_args.append(f"reinterpret_cast<{qual}>({var}.data_ptr())")
-    lines.append(f"    int rc = zero_launch_{kernel.name}({', '.join(call_args)}, stream);")
-    lines.append(f'    TORCH_CHECK(rc == 0, "zero_launch_{kernel.name} contract error rc=", rc);')
+    lines.append(f"    int rc = {kernel.name}_launch_stream({', '.join(call_args)}, stream);")
+    lines.append(f'    TORCH_CHECK(rc == 0, "{kernel.name}_launch_stream contract error rc=", rc);')
     if len(out_tensors) == 1:
         lines.append(f"    return {out_tensors[0].name};")
     else:
