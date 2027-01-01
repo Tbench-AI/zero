@@ -1,0 +1,17 @@
+T: const = 256
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def huber_loss(
+    N: dim,
+    delta: f32,
+    pred: In[f32, N],
+    target: In[f32, N],
+    out: Out[f32, N],
+):
+    requires(N > 0)
+    requires(isfinite(delta) and delta > 0.0 and delta <= 10.0)
+    requires(bounded(pred, 16.0) and bounded(target, 16.0))
+    i = bid(0) * T + tid(0)
+    if i < N:
+        diff = abs(pred[i] - target[i])
+        out[i] = 0.5 * diff * diff if diff <= delta else delta * (diff - 0.5 * delta)

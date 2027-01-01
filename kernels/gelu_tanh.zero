@@ -1,0 +1,16 @@
+T: const = 256
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def gelu_tanh(
+    N: dim,
+    x: In[f32, N],
+    out: Out[f32, N],
+):
+    requires(N > 0)
+    requires(bounded(x, 8.0))
+    i = bid(0) * T + tid(0)
+    if i < N:
+        v = x[i]
+        inner = 0.79788456 * (v + 0.044715 * v * v * v)
+        s = 1.0 / (1.0 + exp(-2.0 * inner))
+        out[i] = 0.5 * v * (2.0 * s)
