@@ -12,6 +12,7 @@ Vulkan, CPU) via:
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import socket
@@ -19,6 +20,50 @@ import struct
 import threading
 from dataclasses import asdict, dataclass
 from typing import Any
+
+VALID_TRANSPORTS: tuple[str, ...] = ("auto", "tcp", "nccl", "rccl")
+
+
+def probe_collective_transport(
+    requested: str = "auto",
+    *,
+    loader: Any = None,
+) -> dict[str, Any]:
+    """Dynamically probe libnccl.so / librccl.so via ctypes/dlopen with graceful C11 TCP fallback."""
+    req = (requested or "auto").strip().lower()
+    if req not in VALID_TRANSPORTS:
+        raise ValueError(f"Unsupported transport `{requested}`. Expected one of {VALID_TRANSPORTS}.")
+
+    if req == "tcp":
+        return {"requested": req, "active": "tcp", "gpu_direct": False, "library": None, "fallback_used": False}
+
+    load_fn = loader if loader is not None else ctypes.CDLL
+
+    def _try_load(candidates: tuple[str, ...]) -> str | None:
+        for name in candidates:
+            try:
+                lib = load_fn(name)
+                if getattr(lib, "ncclAllReduce", None) is not None:
+                    return name
+            except OSError:
+                continue
+        return None
+
+    if req in ("auto", "nccl"):
+        found = _try_load(("libnccl.so.2", "libnccl.so", "nccl64_2.dll"))
+        if found is not None:
+            return {"requested": req, "active": "nccl", "gpu_direct": True, "library": found, "fallback_used": False}
+        if req == "nccl":
+            return {"requested": req, "active": "tcp", "gpu_direct": False, "library": None, "fallback_used": True}
+
+    if req in ("auto", "rccl"):
+        found = _try_load(("librccl.so.1", "librccl.so"))
+        if found is not None:
+            return {"requested": req, "active": "rccl", "gpu_direct": True, "library": found, "fallback_used": False}
+        if req == "rccl":
+            return {"requested": req, "active": "tcp", "gpu_direct": False, "library": None, "fallback_used": True}
+
+    return {"requested": req, "active": "tcp", "gpu_direct": False, "library": None, "fallback_used": req != "auto"}
 
 
 @dataclass(frozen=True)
@@ -54,6 +99,7 @@ def plan_heterogeneous_fleet(
     total_layers: int,
     layer_vram_gb: float = 1.5,
     diloco_inner_steps: int = 100,
+    transport: str = "auto",
 ) -> FleetPlan:
     """Compute a physically grounded heterogeneous execution plan across mixed-vendor GPUs."""
     if not devices:
@@ -153,6 +199,12 @@ def plan_heterogeneous_fleet(
         for v in islands
     }
 
+    transport_info = probe_collective_transport(transport)
+    if transport_info["fallback_used"]:
+        warnings.append(
+            f"Requested GPU collective transport `{transport_info['requested']}` is unavailable at runtime; falling back cleanly to C11 TCP."
+        )
+
     strategy = "heterogeneous_diloco_weighted_dp" if len(vendors) > 1 or min_link < 200.0 else "homogeneous_fsdp_pp"
     return FleetPlan(
         global_batch=global_batch,
@@ -162,6 +214,7 @@ def plan_heterogeneous_fleet(
         pipeline_stages=pipeline_stages,
         sync_topology={
             "vendors": vendors,
+            "transport": transport_info,
             "intra_vendor_islands": {v: {"backend": island_backends[v], "workers": ws} for v, ws in islands.items()},
             "cross_vendor_bridge": "TCP/RDMA FP32/FP8 All-Reduce + DiLoCo Outer Nesterov" if len(vendors) > 1 else "native",
         },

@@ -1,0 +1,34 @@
+T: const = 256
+BLOCK_SIZE: const = 4 * T
+
+@kernel(grid=(N,), block=(T,))
+def kl_div(
+    N: dim,
+    D: dim,
+    eps: f32,
+    p: In[f32, N, D],
+    q: In[f32, N, D],
+    out: Out[f32, N],
+):
+    requires(N > 0 and D > 0 and D <= 16384)
+    requires(D % BLOCK_SIZE == 0)
+    requires(isfinite(eps) and eps > 0.0 and eps <= 1.0)
+    requires(bounded(p, 1.0) and bounded(q, 1.0))
+    r = bid(0)
+    t = tid(0)
+    if r < N:
+        acc = 0.0
+        for b in range(0, D, BLOCK_SIZE):
+            j = b + 4 * t
+            p0 = max(p[r, j], 0.0) + eps
+            q0 = max(q[r, j], 0.0) + eps
+            p1 = max(p[r, j + 1], 0.0) + eps
+            q1 = max(q[r, j + 1], 0.0) + eps
+            p2 = max(p[r, j + 2], 0.0) + eps
+            q2 = max(q[r, j + 2], 0.0) + eps
+            p3 = max(p[r, j + 3], 0.0) + eps
+            q3 = max(q[r, j + 3], 0.0) + eps
+            acc = acc + p0 * (log(p0) - log(q0)) + p1 * (log(p1) - log(q1)) + p2 * (log(p2) - log(q2)) + p3 * (log(p3) - log(q3))
+        total = block_sum(acc)
+        if t == 0:
+            out[r] = total

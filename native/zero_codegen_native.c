@@ -2228,18 +2228,30 @@ bool zc_emit_kernel_gpu(const zc_module_t *mod, const zc_kernel_t *k, const zc_t
     if (is_cuda) {
         if (k->uses_tile_mma64x128) {
             fputs("    constexpr size_t _dyn_smem = 73856u;\n", out);
-            fprintf(out, "    if (cudaFuncSetAttribute(zero_%s, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(_dyn_smem)) != cudaSuccess) return 5;\n", k->name);
+            fputs("    cudaStreamCaptureStatus _cap_status = cudaStreamCaptureStatusNone;\n", out);
+            fputs("    if (cudaStreamIsCapturing(stream, &_cap_status) != cudaSuccess) return 5;\n", out);
+            fputs("    if (_cap_status == cudaStreamCaptureStatusNone) {\n", out);
+            fprintf(out, "        if (cudaFuncSetAttribute(zero_%s, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(_dyn_smem)) != cudaSuccess) return 5;\n", k->name);
+            fputs("    }\n", out);
             fprintf(out, "    zero_%s<<<grid, block, _dyn_smem, stream>>>(", k->name);
         } else {
             fprintf(out, "    zero_%s<<<grid, block, 0, stream>>>(", k->name);
         }
         for (int i = 0; i < k->n_params; ++i) { if (i > 0) fputs(", ", out); fputs(k->params[i].name, out); }
-        fputs(");\n    return (cudaGetLastError() == cudaSuccess) ? 0 : 5;\n}\n", out);
+        fputs(");\n    return (cudaGetLastError() == cudaSuccess) ? 0 : 5;\n}\n\n", out);
     } else {
         fprintf(out, "    hipLaunchKernelGGL(zero_%s, grid, block, 0, stream", k->name);
         for (int i = 0; i < k->n_params; ++i) fprintf(out, ", %s", k->params[i].name);
-        fputs(");\n    return (hipGetLastError() == hipSuccess) ? 0 : 5;\n}\n", out);
+        fputs(");\n    return (hipGetLastError() == hipSuccess) ? 0 : 5;\n}\n\n", out);
     }
+    fprintf(out, "extern \"C\" int %s_launch_stream(", k->name);
+    emit_gpu_param_sig(k, out, false);
+    fprintf(out, ", %s stream) {\n    return zero_launch_%s(", is_cuda ? "cudaStream_t" : "hipStream_t", k->name);
+    for (int i = 0; i < k->n_params; ++i) {
+        if (i > 0) fputs(", ", out);
+        fputs(k->params[i].name, out);
+    }
+    fputs(", stream);\n}\n", out);
     return true;
 }
 
