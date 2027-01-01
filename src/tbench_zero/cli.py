@@ -248,6 +248,36 @@ def _run_differential_for_kernel(
         notes.append(f"backend=sim (phase-based Python binary32 simulator, subgroup={subgroup_width})")
 
     try:
+        if k.name == "l2_norm":
+            shapes = [(1, 1024), (2, 2048)]
+            worst = 0.0
+            for N, D in shapes:
+                x = [rng.uniform(-2.0, 2.0) for _ in range(N * D)]
+                y = [0.0] * (N * D)
+                eps = 1e-6
+                if lib is not None:
+                    fn = getattr(lib, "zero_l2_norm_cpu")
+                    cx = (ctypes.c_float * len(x))(*x)
+                    cy = (ctypes.c_float * len(y))()
+                    rc = fn(N, D, eps, cx, cy)
+                    if rc != 0:
+                        return False, notes + [f"FAIL l2_norm ({N},{D}) rc={rc}"]
+                    y = list(cy)
+                else:
+                    simulate_kernel(k, {"N": N, "D": D, "eps": eps, "x": x, "y": y}, subgroup_width=subgroup_width)
+                ref = [0.0] * (N * D)
+                for r in range(N):
+                    row = x[r * D : (r + 1) * D]
+                    inv = 1.0 / math.sqrt(sum(v * v for v in row) + eps)
+                    for j in range(D):
+                        ref[r * D + j] = row[j] * inv
+                err = max(abs(a - b) for a, b in zip(y, ref, strict=True))
+                worst = max(worst, err)
+                if err > 1e-5 or any(not math.isfinite(a) for a in y):
+                    return False, notes + [f"FAIL l2_norm ({N},{D}) max_abs_err={err:.3e}"]
+            notes.append(f"PASS l2_norm ({len(shapes)} shapes, max_abs_err={worst:.3e})")
+            return True, notes
+
         if k.name == "rms_norm":
             shapes = [(1, 1024), (2, 1024), (3, 2048)]
             worst = 0.0
