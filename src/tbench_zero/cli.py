@@ -791,6 +791,45 @@ def _run_differential_for_kernel(
             notes.append(f"PASS moe_topk_router (N={N}, E={E}, K={K}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "rope_bf16":
+            N, H = 3, 130
+            xe_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * H)]
+            xo_u16 = [f32_to_bf16_u16(rng.uniform(-2.0, 2.0)) for _ in range(N * H)]
+            ct = [math.cos(0.1 * i) for i in range(N * H)]
+            st = [math.sin(0.1 * i) for i in range(N * H)]
+            ye_u16, yo_u16 = [0] * (N * H), [0] * (N * H)
+            if lib is not None:
+                fn = getattr(lib, "zero_rope_bf16_cpu")
+                cye, cyo = (ctypes.c_uint16 * (N * H))(), (ctypes.c_uint16 * (N * H))()
+                rc = fn(
+                    N, H,
+                    (ctypes.c_uint16 * (N * H))(*xe_u16),
+                    (ctypes.c_uint16 * (N * H))(*xo_u16),
+                    (ctypes.c_float * (N * H))(*ct),
+                    (ctypes.c_float * (N * H))(*st),
+                    cye, cyo,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL rope_bf16 rc={rc}"]
+                ye_u16, yo_u16 = list(cye), list(cyo)
+            else:
+                simulate_kernel(
+                    k,
+                    {"N": N, "HALF_D": H, "x_even": xe_u16, "x_odd": xo_u16, "cos_t": ct, "sin_t": st, "y_even": ye_u16, "y_odd": yo_u16},
+                    subgroup_width=subgroup_width,
+                )
+            xe_f = [bf16_u16_to_f32(v) for v in xe_u16]
+            xo_f = [bf16_u16_to_f32(v) for v in xo_u16]
+            ye_f = [bf16_u16_to_f32(v) for v in ye_u16]
+            yo_f = [bf16_u16_to_f32(v) for v in yo_u16]
+            ref_e = [a * c - b * s for a, b, c, s in zip(xe_f, xo_f, ct, st, strict=True)]
+            ref_o = [a * s + b * c for a, b, c, s in zip(xe_f, xo_f, ct, st, strict=True)]
+            err = max(max(abs(a - b) for a, b in zip(ye_f, ref_e, strict=True)), max(abs(a - b) for a, b in zip(yo_f, ref_o, strict=True)))
+            if err > 2.5e-2:
+                return False, notes + [f"FAIL rope_bf16 max_abs_err={err:.3e}"]
+            notes.append(f"PASS rope_bf16 (N={N}, HALF_D={H}, max_abs_err={err:.3e})")
+            return True, notes
+
         if k.name == "qk_norm":
             N_ROWS, HEAD_DIM, eps = 4, 128, 1e-5
             q_in = [rng.uniform(-2.0, 2.0) for _ in range(N_ROWS * HEAD_DIM)]
