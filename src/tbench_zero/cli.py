@@ -791,6 +791,57 @@ def _run_differential_for_kernel(
             notes.append(f"PASS moe_topk_router (N={N}, E={E}, K={K}, max_abs_err={worst:.3e})")
             return True, notes
 
+        if k.name == "flash_attn_gqa":
+            B, H_Q, H_KV, S, D = 2, 4, 2, 4, 64
+            scale = 1.0 / math.sqrt(D)
+            nq = B * H_Q * S * D
+            nkv = B * H_KV * S * D
+            Q = [rng.uniform(-1.0, 1.0) for _ in range(nq)]
+            K = [rng.uniform(-1.0, 1.0) for _ in range(nkv)]
+            V = [rng.uniform(-1.0, 1.0) for _ in range(nkv)]
+            O = [0.0] * nq
+            if lib is not None:
+                fn = getattr(lib, "zero_flash_attn_gqa_cpu")
+                co = (ctypes.c_float * nq)()
+                rc = fn(
+                    B, H_Q, H_KV, S, scale,
+                    (ctypes.c_float * nq)(*Q),
+                    (ctypes.c_float * nkv)(*K),
+                    (ctypes.c_float * nkv)(*V),
+                    co,
+                )
+                if rc != 0:
+                    return False, notes + [f"FAIL flash_attn_gqa rc={rc}"]
+                O = list(co)
+            else:
+                simulate_kernel(
+                    k,
+                    {"B": B, "H_Q": H_Q, "H_KV": H_KV, "S": S, "scale": scale, "Q": Q, "K": K, "V": V, "O": O},
+                    subgroup_width=subgroup_width,
+                )
+            ref = [0.0] * nq
+            g = H_Q // H_KV
+            for b in range(B):
+                for qh in range(H_Q):
+                    kvh = qh // g
+                    q_base = (b * H_Q + qh) * S * D
+                    kv_base = (b * H_KV + kvh) * S * D
+                    for qi in range(S):
+                        scores = [
+                            sum(Q[q_base + qi * D + d] * K[kv_base + kj * D + d] for d in range(D)) * scale
+                            for kj in range(qi + 1)
+                        ]
+                        m = max(scores)
+                        ws = [math.exp(sc - m) for sc in scores]
+                        denom = sum(ws)
+                        for d in range(D):
+                            ref[q_base + qi * D + d] = sum(ws[kj] * V[kv_base + kj * D + d] for kj in range(qi + 1)) / denom
+            err = max(abs(a - b) for a, b in zip(O, ref, strict=True))
+            if err > 1e-5:
+                return False, notes + [f"FAIL flash_attn_gqa max_abs_err={err:.3e}"]
+            notes.append(f"PASS flash_attn_gqa (B={B}, H_Q={H_Q}, H_KV={H_KV}, S={S}, max_abs_err={err:.3e})")
+            return True, notes
+
         if k.name in ("paged_kv_append", "paged_kv_append_bf16"):
             is_bf16 = k.name == "paged_kv_append_bf16"
             NUM_TOKENS, NUM_BLOCKS, PHYS_BLOCK_BASE, SLOT_OFFSET = 20, 4, 1, 5
