@@ -46,6 +46,7 @@ from .ir import KernelIR, pretty_print_kernel
 from .lsp import run_lsp_server
 from .perf_gate import evaluate_perf_gate, parse_compiler_resource_log
 from .pkg import init_package, install_bundle, list_installed_packages, pack_bundle, verify_bundle
+from .proof_report import build_proof_certificate_report, render_proof_report_markdown
 from .targets import resolve_targets
 from .verify import verify_module
 
@@ -1085,6 +1086,18 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0 if res["reward"] >= 1.0 else 1
 
 
+def _cmd_report(args: argparse.Namespace) -> int:
+    rep = build_proof_certificate_report(Path(args.path), target_spec=args.target, timeout_ms=args.timeout_ms)
+    text = json.dumps(rep, indent=2) + "\n" if args.format == "json" else render_proof_report_markdown(rep)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0 if rep["passed"] else 1
+
+
 def _cmd_perf_gate(args: argparse.Namespace) -> int:
     log_text = Path(args.log).read_text(encoding="utf-8", errors="replace")
     stats = parse_compiler_resource_log(log_text, backend=args.backend)
@@ -1269,6 +1282,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_evl.add_argument("--target", default="all")
     p_evl.add_argument("--timeout-ms", type=int, default=3000)
     p_evl.set_defaults(func=_cmd_eval)
+
+    p_rep = sub.add_parser("report", help="Generate a SHA-256 bound Z3 proof certificate & SMEM report across targets.")
+    p_rep.add_argument("path", help="Path to .zero kernel file.")
+    p_rep.add_argument("--target", default="all")
+    p_rep.add_argument("--timeout-ms", type=int, default=3000)
+    p_rep.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_rep.add_argument("--out", default="", help="Optional output file path.")
+    p_rep.set_defaults(func=_cmd_report)
 
     p_lsp = sub.add_parser("lsp", help="Start the stdio JSON-RPC 2.0 Language Server for live Z3 IDE diagnostics.")
     p_lsp.add_argument("--target", default="cuda:sm90,hip:gfx942")
