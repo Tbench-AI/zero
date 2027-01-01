@@ -248,6 +248,33 @@ def _run_differential_for_kernel(
         notes.append(f"backend=sim (phase-based Python binary32 simulator, subgroup={subgroup_width})")
 
     try:
+        if k.name == "rms_norm":
+            shapes = [(1, 1024), (2, 1024), (3, 2048)]
+            worst = 0.0
+            for N, D in shapes:
+                x = [rng.uniform(-2.0, 2.0) for _ in range(N * D)]
+                w = [rng.uniform(-1.5, 1.5) for _ in range(D)]
+                y = [0.0] * (N * D)
+                eps = 1e-5
+                if lib is not None:
+                    fn = getattr(lib, "zero_rms_norm_cpu")
+                    cx = (ctypes.c_float * len(x))(*x)
+                    cw = (ctypes.c_float * len(w))(*w)
+                    cy = (ctypes.c_float * len(y))()
+                    rc = fn(N, D, eps, cx, cw, cy)
+                    if rc != 0:
+                        return False, notes + [f"FAIL rms_norm ({N},{D}) rc={rc}"]
+                    y = list(cy)
+                else:
+                    simulate_kernel(k, {"N": N, "D": D, "eps": eps, "x": x, "w": w, "y": y}, subgroup_width=subgroup_width)
+                ref = _ref_add_rms(x, [0.0] * (N * D), w, N, D, eps)
+                err = max(abs(a - b) for a, b in zip(y, ref, strict=True))
+                worst = max(worst, err)
+                if err > 1e-5 or any(not math.isfinite(a) for a in y):
+                    return False, notes + [f"FAIL rms_norm ({N},{D}) max_abs_err={err:.3e}"]
+            notes.append(f"PASS rms_norm ({len(shapes)} shapes, max_abs_err={worst:.3e})")
+            return True, notes
+
         if k.name == "kl_div":
             N, D, eps = 2, 1024, 1e-6
             p_raw = [rng.uniform(0.01, 1.0) for _ in range(N * D)]
