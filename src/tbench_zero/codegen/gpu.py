@@ -1155,9 +1155,13 @@ def emit_gpu_source(
     if is_cuda:
         if kernel.uses_tile_mma64x128:
             lines.append("    constexpr size_t _dyn_smem = 73856u;")
+            lines.append("    cudaStreamCaptureStatus _cap_status = cudaStreamCaptureStatusNone;")
+            lines.append("    if (cudaStreamIsCapturing(stream, &_cap_status) != cudaSuccess) return 5;")
+            lines.append("    if (_cap_status == cudaStreamCaptureStatusNone) {")
             lines.append(
-                f"    if (cudaFuncSetAttribute(zero_{kernel.name}, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(_dyn_smem)) != cudaSuccess) return 5;"
+                f"        if (cudaFuncSetAttribute(zero_{kernel.name}, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(_dyn_smem)) != cudaSuccess) return 5;"
             )
+            lines.append("    }")
             lines.append(f"    zero_{kernel.name}<<<grid, block, _dyn_smem, stream>>>({call_args});")
         else:
             lines.append(f"    zero_{kernel.name}<<<grid, block, 0, stream>>>({call_args});")
@@ -1165,6 +1169,12 @@ def emit_gpu_source(
     else:
         lines.append(f"    hipLaunchKernelGGL(zero_{kernel.name}, grid, block, 0, stream, {call_args});")
         lines.append("    return (hipGetLastError() == hipSuccess) ? 0 : 5;")
+    lines.append("}")
+    lines.append("")
+    lines.append(
+        f'extern "C" int {kernel.name}_launch_stream({_param_sig(kernel, with_restrict=False)}, {stream_ty} stream) {{'
+    )
+    lines.append(f"    return zero_launch_{kernel.name}({call_args}, stream);")
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
@@ -1176,6 +1186,7 @@ def emit_abi_manifest(kernel: KernelIR, targets: list[TargetSpec]) -> dict[str, 
         "compiler_version": __version__,
         "kernel": kernel.name,
         "entrypoint": f"zero_{kernel.name}",
+        "stream_entrypoint": f"{kernel.name}_launch_stream",
         "cpu_entrypoint": f"zero_{kernel.name}_cpu",
         "block": list(kernel.block),
         "params": [
