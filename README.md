@@ -49,7 +49,7 @@ Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.c
 | Layer | CLI / Module | What It Delivers |
 |---|---|---|
 | **1. `zero-core` Multi-Vendor Compiler** | `zero check --json`, `zero build`, `zero test`, `native/zeroc`, `compiler/zero_stage3.zero` | 6 hardware backends (`cuda:sm90`/`sm_90a`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`), aligned `float4` / 64-bit `bf16`/`fp16` coalesced `load4`/`store4`, Vulkan 1.2 `GL_KHR_shader_subgroup_arithmetic`, Z3-proved `mma_tile16` & `mma_tile64x128` (Hopper `wgmma.mma_async.m64n128k16` + 3-stage `cp.async.L2::128B` / AMD CDNA3 `mfma` / Metal `simdgroup_float8x8`), full Stage-3 fixed-point self-hosting (`Gen2 == Gen3`), and sub-second `--json` + `verify_ms` diagnostics |
-| **2. `zero-kernels` Verified LLM Library** | `kernels/*.zero` (15 kernels) | `add_rms`, `add_rms_bf16`, `gemm`, `gemm_bf16`, `gemm_wmma`, `gemm_wgmma_64x128` (Hopper WGMMA / CDNA3 MFMA 64x128), `softmax`, `softmax_vec4`, `log_softmax`, `swiglu`, `swiglu_bf16`, `rope`, `flash_attn`, `flash_attn_v2` (single-pass online-softmax causal), `adamw` — all formally verified across all 6 targets & differentially tested |
+| **2. `zero-kernels` Verified LLM Library** | `kernels/*.zero` (38 kernels) | GEMM/Tensor Cores (`gemm`, `gemm_bf16`, `gemm_wmma`, `gemm_wgmma_64x128`), Attention & KV-Cache (`flash_attn`, `flash_attn_v2`, `flash_attn_gqa`, `paged_kv_append`, `paged_kv_append_bf16`), Norms & RoPE (`add_rms`, `add_rms_bf16`, `rms_norm`, `rms_norm_bf16`, `layernorm`, `qk_norm`, `l2_norm`, `rope`, `rope_bf16`), Softmax & Losses (`softmax`, `softmax_vec4`, `log_softmax`, `cross_entropy`, `kl_div`, `huber_loss`, `cosine_sim`), Activations & MLPs (`swiglu`, `swiglu_bf16`, `geglu`, `relu2_glu`, `silu`, `gelu_tanh`, `elu`, `leaky_relu`, `hard_swish`, `mish`, `softplus`), Routing & Optimizers (`moe_topk_router`, `adamw`) — all formally verified across all 6 default targets & differentially tested |
 | **3. PyTorch, Rust & Go Ecosystem Interop** | `tbench_zero.load_torch_op`, `bindings/rust/tbench-zero/`, `zero bind` | Drop-in zero-copy `torch.library.custom_op` + `register_fake` (`torch.compile(fullgraph=True)` tested in CI), offline-compiling zero-crate Rust FFI crate (`AlignedBuffer<T>` + `cargo test` in CI), and Go `cgo` bindings |
 | **4. `zero grad` + GIL-Free Tensor Runtime** | `zero grad <kernel.zero>`, `runtime/zero_tensor.{h,c}` | Symbolic reverse-mode autodiff emitting Z3-verifiable `.zero` backward kernels + 16-byte aligned zero-dependency C11 `f32`/`bf16`/`fp16` tensor runtime |
 | **5. `zero-dist` Heterogeneous GPU Pooling** | `zero plan`, `runtime/zero_dist.c`, `tbench_zero.dist` | Pools mixed NVIDIA + AMD + Apple + Vulkan clusters via capacity-weighted micro-batching, VRAM-bounded asymmetric pipeline partitioning, live multi-worker C11 TCP All-Reduce/Broadcast/Barrier, and DiLoCo outer Nesterov sync |
@@ -60,6 +60,7 @@ Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.c
 - **Consumer & Workstation CUDA Targets (`src/tbench_zero/targets.py`):** Added `cuda:sm86` (RTX 3090/3080/A6000 Ampere) and `cuda:sm89` (RTX 4090/L4/L40S Ada Lovelace) alongside the existing 6 default targets (`--target cuda:consumer` or `--target all-extended`).
 - **Quantized Tensor Profiles & Safety Verifier (`src/tbench_zero/quant.py`):** Added bit-exact OCP `fp8_e4m3`, `fp8_e5m2`, signed `int4` nibble packing, and GGML-layout `q4_k` (256 weights = 144 B) helpers plus `zero quant-check` (proves overflow, pack alignment, shared-memory footprint, and F32 accumulator bounds via Z3 when installed or exact analytical interval arithmetic otherwise).
 - **AOT Tile Autotuner (`src/tbench_zero/autotune.py`):** Added `zero autotune --target <id> --m M --n N --k K --dtype <dt>` to filter illegal tiles by hardware shared-memory/thread/subgroup constraints and rank legal candidates using a transparent analytical roofline proxy (no unverified GPU timing claims).
+- **SHA-256 Proof Certificate & Compiler Resource Gates (`src/tbench_zero/proof_report.py`, `src/tbench_zero/perf_gate.py`):** Added `zero report <kernel.zero> --format markdown|json` for SHA-256 source-bound multi-target Z3 proof & SMEM summaries, plus `zero perf-gate <log>` to parse `nvcc -Xptxas -v` / AMDGPU logs and fail CI on local-memory register spills.
 - **Portable Inference Demo (`examples/zero_infer_demo.zero`):** Standalone fused residual-scale kernel verifying across consumer and datacenter targets.
 
 ---
@@ -102,26 +103,70 @@ Because every compiled Zero kernel emits standalone `.cu`, `.hip`, `.metal`, `.c
 
 ---
 
-## Verified LLM Kernel Library (`kernels/`)
+## Verified LLM Kernel Library (`kernels/`, 38 Kernels)
 
-Every kernel below verifies across all 6 hardware targets and passes offline differential testing against a mathematical reference oracle:
+Every kernel below verifies across all 6 default hardware targets (`cuda:sm90`, `cuda:sm100`, `hip:gfx942`, `metal:apple`, `vulkan:spirv`, `cpu:c11`) and passes offline differential testing against a mathematical reference oracle:
 
+### GEMM & Hardware Tensor Cores (4)
 | Kernel | Storage Dtype | Highlights |
 |---|---|---|
-| [add_rms.zero](kernels/add_rms.zero) | `f32` | Vectorized `load4`/`store4` fused residual + RMSNorm with `block_sum` |
-| [add_rms_bf16.zero](kernels/add_rms_bf16.zero) | `bf16` | Native `bf16` storage (`uint16_t*` ABI) with strict `f32` accumulation |
 | [gemm.zero](kernels/gemm.zero) | `f32` | 16x16 shared/LDS tiled matrix multiply with proved backedge barrier |
 | [gemm_bf16.zero](kernels/gemm_bf16.zero) | `bf16` | `bf16` storage tiled GEMM with `f32` accumulation |
 | [gemm_wmma.zero](kernels/gemm_wmma.zero) | `bf16 -> f32` | Z3-proved 16x16x16 hardware Tensor/Matrix Core GEMM (`nvcuda::wmma` / CDNA3 `mfma` / Metal `simdgroup_matrix`) |
 | [gemm_wgmma_64x128.zero](kernels/gemm_wgmma_64x128.zero) | `bf16 -> f32` | Z3-proved 64x128x64 Hopper `sm_90a` native WGMMA + 3-stage `cp.async.L2::128B` / CDNA3 24 KiB LDS MFMA / Metal 3.1 GEMM (measured on H100) |
+
+### Attention & Paged KV-Cache (5)
+| Kernel | Storage Dtype | Highlights |
+|---|---|---|
+| [flash_attn.zero](kernels/flash_attn.zero) | `f32` | Shared-query-cached 2-pass scaled dot-product attention with proved non-zero denominator |
+| [flash_attn_v2.zero](kernels/flash_attn_v2.zero) | `f32` | Single-pass online-softmax causal FlashAttention-2 proved via contractive-affine loop bounds |
+| [flash_attn_gqa.zero](kernels/flash_attn_gqa.zero) | `f32` | Grouped-Query Attention (GQA) causal FlashAttention-2 kernel |
+| [paged_kv_append.zero](kernels/paged_kv_append.zero) | `f32` | vLLM / SGLang-style Paged KV-Cache block append kernel |
+| [paged_kv_append_bf16.zero](kernels/paged_kv_append_bf16.zero) | `bf16` | Mixed-precision `bf16` storage Paged KV-Cache block append kernel |
+
+### Normalization & Positional Embeddings (9)
+| Kernel | Storage Dtype | Highlights |
+|---|---|---|
+| [add_rms.zero](kernels/add_rms.zero) | `f32` | Vectorized `load4`/`store4` fused residual + RMSNorm with `block_sum` |
+| [add_rms_bf16.zero](kernels/add_rms_bf16.zero) | `bf16` | Native `bf16` storage (`uint16_t*` ABI) fused residual + RMSNorm with strict `f32` accumulation |
+| [rms_norm.zero](kernels/rms_norm.zero) | `f32` | Standalone row-wise RMSNorm with proved positive variance denominator |
+| [rms_norm_bf16.zero](kernels/rms_norm_bf16.zero) | `bf16` | Standalone `bf16` storage RMSNorm with `f32` reduction |
+| [layernorm.zero](kernels/layernorm.zero) | `f32` | Row-wise affine LayerNorm with proved variance and scale bounds |
+| [qk_norm.zero](kernels/qk_norm.zero) | `f32` | Qwen3 / Gemma-3 fused per-head Query + Key RMSNorm (`QK-Norm`) |
+| [l2_norm.zero](kernels/l2_norm.zero) | `f32` | Row-wise L2 embedding normalization with proved epsilon guard |
+| [rope.zero](kernels/rope.zero) | `f32` | Rotary Position Embeddings (`cos`/`sin` pair rotation) |
+| [rope_bf16.zero](kernels/rope_bf16.zero) | `bf16` | Mixed-precision `bf16` storage Rotary Position Embeddings |
+
+### Softmax, Losses & Similarity (7)
+| Kernel | Storage Dtype | Highlights |
+|---|---|---|
 | [softmax.zero](kernels/softmax.zero) | `f32` | Numerically stable 2-pass `block_max` + `exp` + `block_sum` row softmax |
 | [softmax_vec4.zero](kernels/softmax_vec4.zero) | `f32` | 128-bit `float4` coalesced `load4`/`store4` + `v4_max`/`v4_sum` row softmax |
 | [log_softmax.zero](kernels/log_softmax.zero) | `f32` | Log-sum-exp fused log-softmax with Z3-proved `log(denom > 0)` |
+| [cross_entropy.zero](kernels/cross_entropy.zero) | `f32` | Fused log-sum-exp cross-entropy loss kernel |
+| [kl_div.zero](kernels/kl_div.zero) | `f32` | Numerically guarded KL divergence loss kernel |
+| [huber_loss.zero](kernels/huber_loss.zero) | `f32` | Piecewise smooth L1 / Huber loss kernel |
+| [cosine_sim.zero](kernels/cosine_sim.zero) | `f32` | Row-wise cosine similarity with epsilon-guarded denominators |
+
+### Activations & Gated MLPs (11)
+| Kernel | Storage Dtype | Highlights |
+|---|---|---|
 | [swiglu.zero](kernels/swiglu.zero) | `f32` | Fused SiLU-gated MLP (`gate / (1 + exp(-gate)) * up`) |
 | [swiglu_bf16.zero](kernels/swiglu_bf16.zero) | `bf16` | 64-bit coalesced `uint64_t` `bf16` `load4`/`store4` fused SiLU-gated MLP |
-| [rope.zero](kernels/rope.zero) | `f32` | Rotary Position Embeddings (`cos`/`sin` pair rotation) |
-| [flash_attn.zero](kernels/flash_attn.zero) | `f32` | Shared-query-cached 2-pass scaled dot-product attention with proved non-zero denominator |
-| [flash_attn_v2.zero](kernels/flash_attn_v2.zero) | `f32` | Single-pass online-softmax causal FlashAttention-2 proved via contractive-affine loop bounds |
+| [geglu.zero](kernels/geglu.zero) | `f32` | Fused GELU-gated linear unit MLP (`GeGLU`) |
+| [relu2_glu.zero](kernels/relu2_glu.zero) | `f32` | Squared-ReLU gated linear unit MLP (`ReLU^2-GLU`) |
+| [silu.zero](kernels/silu.zero) | `f32` | Elementwise SiLU / Swish activation with proved `exp` bounds |
+| [gelu_tanh.zero](kernels/gelu_tanh.zero) | `f32` | Tanh-approximated GELU activation |
+| [elu.zero](kernels/elu.zero) | `f32` | Exponential Linear Unit (`ELU`) activation |
+| [leaky_relu.zero](kernels/leaky_relu.zero) | `f32` | Leaky ReLU activation |
+| [hard_swish.zero](kernels/hard_swish.zero) | `f32` | Piecewise linear Hard-Swish activation |
+| [mish.zero](kernels/mish.zero) | `f32` | Smooth Mish (`x * tanh(softplus(x))`) activation |
+| [softplus.zero](kernels/softplus.zero) | `f32` | Numerically bounded Softplus activation |
+
+### Routing & Optimizers (2)
+| Kernel | Storage Dtype | Highlights |
+|---|---|---|
+| [moe_topk_router.zero](kernels/moe_topk_router.zero) | `f32` | Mixture-of-Experts (MoE) Top-K router + token dispatch kernel |
 | [adamw.zero](kernels/adamw.zero) | `f32` | Decoupled weight-decay AdamW fused optimizer update |
 
 ---
@@ -147,9 +192,10 @@ zero check examples/unsafe_barrier.zero
 zero check examples/unsafe_epsilon.zero
 zero check examples/unsafe_exp_overflow.zero
 
-# 2. Verify all 15 LLM kernels across CUDA, HIP, Metal, Vulkan, and CPU C11
+# 2. Verify kernels across CUDA, HIP, Metal, Vulkan, and CPU C11 (38 kernels in kernels/)
 zero check kernels/softmax.zero --target all
-zero check kernels/flash_attn.zero --target all
+zero check kernels/flash_attn_gqa.zero --target all
+zero report kernels/qk_norm.zero --target all --format markdown
 
 # 3. Emit standalone .cu, .hip, .metal, .comp, .c/.h, ABI JSON, and .smt2 proofs
 zero build kernels/add_rms_bf16.zero --target all --out build/add_rms_bf16
@@ -157,22 +203,27 @@ zero build kernels/add_rms_bf16.zero --target all --out build/add_rms_bf16
 # 4. Run offline differential tests (warp=32 and AMD wave=64)
 zero test kernels/softmax.zero --cpu-subgroup 64
 
-# 5. Generate PyTorch, Rust, and Go bindings
+# 5. Generate PyTorch, Rust, Go, JAX, and CMake bindings
 zero bind kernels/swiglu.zero --lang all --out build/bindings
 
 # 6. Synthesize a Z3-verifiable backward kernel automatically
 zero grad kernels/swiglu.zero --out build/swiglu_bwd.zero
 zero check build/swiglu_bwd.zero --target all
 
-# 7. Plan heterogeneous multi-vendor training (e.g. 2x H100 + 2x MI300X + 1x M3 Ultra)
-zero plan --global-batch 64 --layers 40
+# 7. Verify FP8/INT4/Q4_K quantization bounds & rank legal tile configs
+zero quant-check --dtype fp8_e4m3 --input-bound 4.0 --scale 0.25 --target cuda:sm89
+zero autotune --target cuda:sm89 --m 2048 --n 2048 --k 2048 --dtype bf16
 
-# 8. Pack and replay-verify a proof-carrying bundle
+# 8. Plan heterogeneous multi-vendor training (e.g. 2x H100 + 2x MI300X + 1x M3 Ultra)
+zero plan examples/fleet.json --global-batch 64 --layers 40
+
+# 9. Pack, verify, and install a proof-carrying bundle
 zero pkg pack kernels/softmax.zero build/softmax
 zero pkg verify build/softmax
 
-# 9. Benchmark locally or run RLVR proof-oracle evaluation
+# 10. Benchmark locally, check ptxas/AMDGPU spill gates, or run RLVR proof-oracle evaluation
 zero bench kernels/swiglu.zero --iters 20
+zero perf-gate build/ptxas.log --max-spill-bytes 0
 zero eval kernels/softmax.zero --target all
 ```
 
@@ -182,6 +233,8 @@ zero eval kernels/softmax.zero --target all
 
 | Target ID | Backend | Arch | Subgroup Width | Static Shared / LDS Limit | Emitted File |
 |---|---|---|---|---|---|
+| `cuda:sm86` | CUDA C++17 | `sm_86` (NVIDIA RTX 3090/A6000) | 32-lane warp | 48 KiB (49,152 B) | `<kernel>.sm86.cu` |
+| `cuda:sm89` | CUDA C++17 | `sm_89` (NVIDIA RTX 4090/L40S) | 32-lane warp | 48 KiB (49,152 B) | `<kernel>.sm89.cu` |
 | `cuda:sm90` | CUDA C++17 | `sm_90` (NVIDIA H100) | 32-lane warp | 48 KiB (49,152 B) | `<kernel>.sm90.cu` |
 | `cuda:sm100` | CUDA C++17 | `sm_100` (NVIDIA B200) | 32-lane warp | 48 KiB (49,152 B) | `<kernel>.sm100.cu` |
 | `hip:gfx942` | ROCm HIP C++17 | `gfx942` (AMD MI300X) | 64-lane wavefront | 64 KiB (65,536 B) | `<kernel>.gfx942.hip` |
@@ -189,7 +242,7 @@ zero eval kernels/softmax.zero --target all
 | `vulkan:spirv` | Vulkan GLSL 4.50 | `spirv1.3` (NVIDIA/AMD/Intel/Mobile) | 32-lane portable | 32 KiB (32,768 B) | `<kernel>.comp` |
 | `cpu:c11` | Portable C11 | Host CPU | 32 or 64 (`--cpu-subgroup`) | 48 KiB portable budget | `<kernel>.c` + `<kernel>.h` |
 
-Aliases accepted by `--target`: `all`, `cuda`, `hip`, `rocm`, `metal`, `apple`, `vulkan`, `spirv`, `cpu`, `c11`, or any comma-separated combination.
+Aliases accepted by `--target`: `all` (6 default datacenter/portable targets), `all-extended` (all 8 targets including `sm86`/`sm89`), `cuda`, `cuda:consumer` (`sm86`,`sm89`), `hip`, `rocm`, `metal`, `apple`, `vulkan`, `spirv`, `cpu`, `c11`, or any comma-separated combination.
 
 ---
 
@@ -257,9 +310,9 @@ Every push runs live GitHub Actions CI across **5 real native vendor compilers c
 - **Stage-2 Native `zeroc` + Stage-3 Fixed-Point Self-Hosting (`native-zeroc-compiler`):** Built with Clang ASan/UBSan (`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`), dynamically loading `libz3.so` with zero Python, proving all negative counterexamples (`Z1001`, `Z1401`, `Z1301`, `Z1302`, `Z1402`, multiplicative loop widening), building all 15 LLM kernels across all 6 hardware targets, and proving 0-byte-diff fixed-point self-hosting (`Gen2 == Gen3` via `diff -u`).
 - **Python 3.11 / 3.12 / 3.13** on `ubuntu-latest` and `windows-latest` (`compileall -W error::SyntaxWarning` + full unit, ecosystem, and adversarial soundness regression suites).
 - **NVIDIA CUDA compilation** using real `nvcc` inside `nvidia/cuda:12.8.0-devel-ubuntu22.04` targeting `-arch=sm_90`, `-arch=sm_90a` (Hopper WGMMA), and `-arch=sm_100` across Python-emitted, native-`zeroc`-emitted, and Stage-3 self-hosted kernels.
-- **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` across all 15 LLM kernels.
-- **Apple Silicon Metal compilation** using real `xcrun -sdk macosx metal -std=metal3.1` on `macos-latest` across all 15 LLM kernels.
-- **Vulkan SPIR-V compilation** using real Khronos `glslangValidator -V` across all 15 LLM kernels.
+- **AMD ROCm HIP compilation** using real `/opt/rocm/bin/hipcc` inside `rocm/dev-ubuntu-22.04:6.4.3` targeting `--offload-arch=gfx942` across all `kernels/*.zero` files.
+- **Apple Silicon Metal compilation** using real `xcrun -sdk macosx metal -std=metal3.1` on `macos-latest` across all `kernels/*.zero` files.
+- **Vulkan SPIR-V compilation** using real Khronos `glslangValidator -V` across all `kernels/*.zero` files.
 - **CPU C11 native execution** with GCC differential tests (`subgroup=32` & `64`) plus Clang `-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined` (ASan/UBSan) across generated kernels and `runtime/zero_tensor.c`.
 
 NVIDIA **H100 80GB HBM3** measurements are published live above ([`benchmarks/results_h100.json`](benchmarks/results_h100.json)) and on [tbench.in/zero](https://tbench.in/zero). We never publish synthetic or extrapolated GPU speedups; physical silicon runs for Blackwell B200, AMD MI300X, and Apple M-series are tracked in [Issue #2](https://github.com/Tbench-AI/zero/issues/2).
@@ -270,10 +323,10 @@ NVIDIA **H100 80GB HBM3** measurements are published live above ([`benchmarks/re
 
 Zero is licensed under Apache 2.0-NC (source-available, Apache-2.0 terms with Section 10 No Claude exclusion; not OSI-approved open source) and built in the open. We actively welcome contributors across GPU performance engineering, formal verification, runtime systems, and hardware benchmarking ([browse all issues](https://github.com/Tbench-AI/zero/issues) · [join Discussions](https://github.com/Tbench-AI/zero/discussions)):
 
-- **Physical Silicon Benchmarks ([Issue #2](https://github.com/Tbench-AI/zero/issues/2)):** Run our zero-mock harnesses on **AMD Instinct MI300X / MI325X (`hip_bench.hip`)**, **NVIDIA Blackwell B200 (`cuda_bench.cu`)**, **Apple M3/M4 (`metal_bench.mm`)**, and **Vulkan 1.2 GPUs** and PR the raw JSON output.
-- **Peak Roofline GEMM & Attention (`v0.7.0`):** 2-warpgroup `128x256` Hopper WGMMA + TMA (`cp.async.bulk.tensor`) + L2 CTA swizzling ([Issue #6](https://github.com/Tbench-AI/zero/issues/6)), plus Tensor/Matrix Core lowering for `flash_attn_v2` (GQA/MLA & PagedAttention).
-- **Low-Precision Quantization & Autodiff:** FP8 (`e4m3`/`e5m2`) & INT4/INT8 quantized storage with Z3 interval bounds ([Issue #7](https://github.com/Tbench-AI/zero/issues/7)), and cross-thread reduction adjoints (`block_sum`/`block_max`) in `zero grad` ([Issue #8](https://github.com/Tbench-AI/zero/issues/8)).
-- **New Verified LLM Kernels (`good first issue`):** MoE Top-K routing + scatter/gather, Grouped-Query Attention (GQA), Paged KV-cache append, Cross-Entropy fused loss, and LayerNorm/GeGLU.
+- **Physical Silicon Benchmarks ([Issue #2](https://github.com/Tbench-AI/zero/issues/2)):** Run our zero-mock harnesses on **AMD Instinct MI300X / MI325X (`hip_bench.hip`)**, **NVIDIA Blackwell B200 / RTX 4090 (`cuda_bench.cu`)**, **Apple M3/M4 (`metal_bench.mm`)**, and **Vulkan 1.2 GPUs** and PR the raw JSON output.
+- **Peak Roofline GEMM & Attention (`v0.7.0`):** 2-warpgroup `128x256` Hopper WGMMA + TMA (`cp.async.bulk.tensor`) + L2 CTA swizzling ([Issue #6](https://github.com/Tbench-AI/zero/issues/6)), plus Tensor/Matrix Core lowering for `flash_attn_v2` and Multi-Head Latent Attention (MLA).
+- **Low-Precision Codegen & Autodiff:** Hardware FP8 (`e4m3`/`e5m2`) & INT4/Q4_K GEMM codegen lowering paired with `zero quant-check` ([Issue #7](https://github.com/Tbench-AI/zero/issues/7)), and expanded backward reduction adjoints in `zero grad` ([Issue #8](https://github.com/Tbench-AI/zero/issues/8)).
+- **New Verified LLM Kernels (`good first issue`):** Multi-Head Latent Attention (MLA), FlashDecoding split-K, FP8 block-scaled GEMM, Rotary/ALiBi variants, and fused MoE scatter/gather.
 - **Distributed Runtime, Backends & Tooling:** GPU-direct NCCL/RCCL transport for `zero-dist`, Intel Xe / WebGPU SPIR-V validation, VS Code / Neovim LSP diagnostics, and PyPI Trusted Publisher + Homebrew tap ([Issue #9](https://github.com/Tbench-AI/zero/issues/9)).
 
 ---
@@ -282,9 +335,9 @@ Zero is licensed under Apache 2.0-NC (source-available, Apache-2.0 terms with Se
 
 | Repository | Focus | License | Live Page |
 | --- | --- | --- | --- |
-| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (CUDA `sm_90a` WGMMA, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache 2.0-NC | [tbench.in/zero](https://tbench.in/zero) |
-| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark, `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache 2.0-NC | [relay.tbench.in](https://relay.tbench.in) |
-| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio MCP security firewall (`redbox.lock`), SARIF scanner & 8-vector SafePass@1 benchmark | Apache 2.0-NC | [redbox.tbench.in](https://redbox.tbench.in) |
+| [**Tbench-AI/zero**](https://github.com/Tbench-AI/zero) | Z3-verified multi-vendor GPU kernel compiler (38 LLM/GPU kernels, CUDA `sm_86..sm_100`, ROCm HIP, Metal 3.1, Vulkan, C11) with physical H100 benchmarks | Apache 2.0-NC | [tbench.in/zero](https://tbench.in/zero) |
+| [**Tbench-AI/relaybench**](https://github.com/Tbench-AI/relaybench) | Multi-agent coding handoff benchmark (`relay-0.2` long-horizon chains), `HANDOFF.md` linter, formal handoff contracts & 45-model budget router | Apache 2.0-NC | [relay.tbench.in](https://relay.tbench.in) |
+| [**Tbench-AI/redbox**](https://github.com/Tbench-AI/redbox) | Stdio & Streamable HTTP/SSE MCP security firewall (`redbox.lock`), SARIF scanner & 25-vector SafePass@1 benchmark | Apache 2.0-NC | [redbox.tbench.in](https://redbox.tbench.in) |
 
 ---
 
